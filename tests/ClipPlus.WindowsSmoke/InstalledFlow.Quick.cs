@@ -76,7 +76,7 @@ internal static partial class InstalledFlow
     }
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern nint FindWindow(string? className, string title);
+    private static extern nint FindWindow(string? className, string? title);
 
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
