@@ -46,14 +46,17 @@ internal static partial class InstalledFlow
 
     private static AutomationElement? TrayMenuItem(int processId, string name)
     {
+        // WinForms menu windows may be nested in an owned UIA subtree.
+        // Match both item name and the real installed app process.
         var roots = AutomationElement.RootElement.FindAll(TreeScope.Children,
+            System.Windows.Automation.Condition.TrueCondition);
+        var condition = new AndCondition(new PropertyCondition(AutomationElement.NameProperty, name),
             new PropertyCondition(AutomationElement.ProcessIdProperty, processId));
         foreach (AutomationElement root in roots)
         {
             try
             {
-                var item = root.FindFirst(TreeScope.Descendants,
-                    new PropertyCondition(AutomationElement.NameProperty, name));
+                var item = root.FindFirst(TreeScope.Subtree, condition);
                 if (item is not null && !item.Current.IsOffscreen) return item;
             }
             catch (ElementNotAvailableException) { }
@@ -66,16 +69,34 @@ internal static partial class InstalledFlow
         Native.GetWindowThreadProcessId(popup, out var process);
         if (process == 0) throw new InvalidOperationException("ClipPlus tray owner unavailable.");
         AutomationElement? icon = null;
-        AutomationElement? FindIcon() => ShellControl(item =>
-            item.Current.Name.IndexOf("ClipPlus", StringComparison.OrdinalIgnoreCase) >= 0 &&
-            item.Current.ControlType != ControlType.ToolTip);
+        bool IsNotificationIcon(AutomationElement item)
+        {
+            var name = item.Current.Name;
+            if (item.Current.ControlType == ControlType.ToolTip ||
+                !(name.Equals("ClipPlus", StringComparison.OrdinalIgnoreCase) ||
+                    name.IndexOf("ClipPlus (", StringComparison.OrdinalIgnoreCase) >= 0)) return false;
+            // A taskbar application button is not its notification icon.
+            // Match either the exact shortcut tooltip or the notification subtree.
+            if (name.IndexOf("ClipPlus (", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            for (var node = item; node is not null; node = TreeWalker.RawViewWalker.GetParent(node))
+            {
+                var identity = node.Current.ClassName + " " + node.Current.AutomationId + " " + node.Current.Name;
+                if (identity.IndexOf("TrayNotify", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    identity.IndexOf("SystemTray", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    identity.IndexOf("Notification Area", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    identity.IndexOf("Overflow", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+                if (node.Current.ClassName == "Shell_TrayWnd") break;
+            }
+            return false;
+        }
+        AutomationElement? FindIcon() => ShellControl(IsNotificationIcon);
         icon = FindIcon();
         if (icon is null)
         {
             var overflow = ShellControl(item =>
-                item.Current.Name.Equals("Show hidden icons", StringComparison.OrdinalIgnoreCase) ||
+                item.Current.Name.IndexOf("hidden icons", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 item.Current.Name.Equals("Notification Chevron", StringComparison.OrdinalIgnoreCase) ||
-                item.Current.AutomationId == "SystemTrayIconOverflowButton");
+                item.Current.AutomationId.IndexOf("OverflowButton", StringComparison.OrdinalIgnoreCase) >= 0);
             if (overflow is not null) PointerClick(overflow);
             try { Wait(() => (icon = FindIcon()) is not null, "actual ClipPlus notification icon accessible"); }
             catch (InvalidOperationException)
@@ -100,6 +121,7 @@ internal static partial class InstalledFlow
             }
         }
         var rect = icon!.Current.BoundingRectangle;
+        Console.WriteLine($"TRAY selected class={icon.Current.ClassName}, name={icon.Current.Name}, id={icon.Current.AutomationId}, bounds={rect}");
         if (!Native.SetCursorPos((int)(rect.Left + rect.Width / 2), (int)(rect.Top + rect.Height / 2)))
             throw Native.Error("Point to ClipPlus tray icon");
         Pump(TimeSpan.FromMilliseconds(70));
@@ -107,8 +129,27 @@ internal static partial class InstalledFlow
         Pump(TimeSpan.FromMilliseconds(60));
         SendMouse(0x0010); // right up
         AutomationElement? entry = null;
-        Wait(() => (entry = TrayMenuItem((int)process, itemName)) is not null,
-            "actual ClipPlus tray menu opened: " + itemName);
+        try
+        {
+            Wait(() => (entry = TrayMenuItem((int)process, itemName)) is not null,
+                "actual ClipPlus tray menu opened: " + itemName);
+        }
+        catch (InvalidOperationException)
+        {
+            foreach (AutomationElement root in AutomationElement.RootElement.FindAll(TreeScope.Children,
+                System.Windows.Automation.Condition.TrueCondition))
+            {
+                try
+                {
+                    Console.WriteLine($"TRAY after right click root class={root.Current.ClassName}, name={root.Current.Name}, pid={root.Current.ProcessId}");
+                    if (root.Current.ProcessId != process) continue;
+                    foreach (AutomationElement item in root.FindAll(TreeScope.Descendants, System.Windows.Automation.Condition.TrueCondition))
+                        Console.WriteLine($"TRAY app item class={item.Current.ClassName}, name={item.Current.Name}, hidden={item.Current.IsOffscreen}");
+                }
+                catch (ElementNotAvailableException) { }
+            }
+            throw;
+        }
         return entry!;
     }
 

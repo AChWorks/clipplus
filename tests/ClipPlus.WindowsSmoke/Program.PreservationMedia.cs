@@ -24,6 +24,10 @@ internal static partial class Program
     [DllImport("gdi32.dll")]
     private static extern uint GetObjectType(nint handle);
 
+    [DllImport("gdi32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GdiFlush();
+
     private static void VerifyPreservationMedia(nint source, WindowsClipboard clipboard, ClipPayload selected, uint process)
     {
         void Begin()
@@ -81,16 +85,20 @@ internal static partial class Program
         nint failedHandle = 0;
         try
         {
-            clipboard.RestorePreservedClipboard((id, value) =>
+            Retry(() => clipboard.RestorePreservedClipboard((id, value) =>
             {
                 if (id != 2) return Native.SetClipboardData(id, value);
                 failedHandle = value;
+                Native.SetLastError(8); // injected allocation failure, not contention
                 return 0;
-            });
+            }));
             throw new InvalidOperationException("GDI publication fault ignored.");
         }
-        catch (Win32Exception) { }
-        Check(failedHandle != 0 && GetObjectType(failedHandle) == 0 && clipboard.PreservationPending,
+        catch (Win32Exception ex) when (failedHandle != 0 && ex.NativeErrorCode == 8) { }
+        Check(GdiFlush(), "flush native GDI deletion batch");
+        var failedType = GetObjectType(failedHandle);
+        Console.WriteLine($"GDI cleanup: injected={failedHandle != 0}, handle type={failedType}, recovery pending={clipboard.PreservationPending}");
+        Check(failedHandle != 0 && failedType == 0 && clipboard.PreservationPending,
             "untransferred GDI clone freed after failure; original snapshot retained");
         Retry(() => Check(clipboard.RestorePreservedClipboard(), "retry GDI restoration"));
         Retry(() =>
