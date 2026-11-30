@@ -326,8 +326,9 @@ internal sealed partial class WindowsClipboard
                     var medium = NativeFormats.Medium(id);
                     // FORMATETC.tymed is a bitmask. Flat HGLOBAL and
                     // IStream alternatives are preservable only when the
-                    // offered bytes and logical lengths agree. Indexed, device-specific, file
-                    // or structured/source-dependent media are not flattened.
+                    // offered bytes and logical lengths agree. Indexed,
+                    // device-specific, file or structured/source-dependent
+                    // media are not flattened.
                     var flat = medium == TYMED.TYMED_HGLOBAL;
                     var allowed = flat ? TYMED.TYMED_HGLOBAL | TYMED.TYMED_ISTREAM : medium;
                     if (item.ptd != IntPtr.Zero || item.lindex != -1 ||
@@ -427,12 +428,10 @@ internal sealed partial class WindowsClipboard
             // reconstructed from that allocation, even if its tail is zero.
             stream.Stat(out var stat, 1); // STATFLAG_NONAME
             if (stat.cbSize != expected.LongLength) throw Unsupported();
-            // GetData may return the transfer end position, while the
-            // static native OLE projection can return a read-ready stream.
-            // A nonzero intermediate position describes a partial transfer.
+            // IDataObject::GetData transfers through the returned stream
+            // position. Require the whole allocation to be transferable.
             stream.Seek(0, 1, read);
-            var position = Marshal.ReadInt64(read);
-            if (position != 0 && position != expected.LongLength) throw Unsupported();
+            if (Marshal.ReadInt64(read) != expected.LongLength) throw Unsupported();
             stream.Seek(0, 0, IntPtr.Zero);
             var buffer = new byte[Math.Min(8192, expected.Length)];
             var offset = 0;

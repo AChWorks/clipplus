@@ -207,7 +207,7 @@ internal static partial class Program
         }
         finally { if (Marshal.IsComObject(originalOle)) Marshal.ReleaseComObject(originalOle); }
         var originalFlat = ReadFlatOle(format);
-        Check(originalFlat.Global.SequenceEqual(bytes) && originalFlat.Length == bytes.Length &&
+        Check(originalFlat.Global.SequenceEqual(bytes) && originalFlat.Length == bytes.Length && originalFlat.Position == bytes.Length &&
             originalFlat.Stream.SequenceEqual(bytes), "original equivalent OLE allocation, logical length and bytes verified");
         Begin();
         Restore();
@@ -215,7 +215,8 @@ internal static partial class Program
             "equivalent flat OLE multi-medium native bytes restored exactly");
         var restoredFlat = ReadFlatOle(format);
         Check(restoredFlat.Global.SequenceEqual(originalFlat.Global) &&
-            restoredFlat.Length == originalFlat.Length && restoredFlat.Stream.SequenceEqual(originalFlat.Stream),
+            restoredFlat.Length == originalFlat.Length && restoredFlat.Position == originalFlat.Position &&
+            restoredFlat.Stream.SequenceEqual(originalFlat.Stream),
             "restored equivalent OLE allocation, stream length and content agree");
 
         // Do not flush the unequal source: flushing can normalize its media.
@@ -223,19 +224,30 @@ internal static partial class Program
         // parameters. Four zero bytes in the allocation are NOT proof that
         // they are padding outside the logical data transfer.
         var zeroTail = bytes.Take(60).Concat(new byte[4]).ToArray();
-        void VerifyUnequalFlat(FixtureDataObject fixture, byte[] expectedGlobal, byte[] expectedStream, string scenario)
+        void VerifyUnequalFlat(FixtureDataObject fixture, byte[] expectedGlobal, byte[] expectedStream, string scenario,
+            long? transferPosition = null)
         {
             SetOleClipboard(fixture);
+            var expectedPosition = transferPosition ?? expectedStream.LongLength;
             var offered = ReadFlatOle(format);
             Check(offered.Global.SequenceEqual(expectedGlobal) &&
-                offered.Length == expectedStream.LongLength && offered.Stream.SequenceEqual(expectedStream),
+                offered.Length == expectedStream.LongLength && offered.Position == expectedPosition &&
+                offered.Stream.SequenceEqual(expectedStream),
                 scenario + ": independently verified offered HGLOBAL and IStream");
+            // OLE may independently choose the stream for native delayed
+            // materialization, hiding the original verification defect.
+            // Publish the source's actual HGLOBAL representation explicitly
+            // without EmptyClipboard or replacing its OLE owner. This is a
+            // legitimate Win32 same-owner update, not a mocked product input.
+            var sourceOwner = Native.GetClipboardOwner();
+            Retry(() => AddNativeFormat(source, format, expectedGlobal));
+            Check(Native.GetClipboardOwner() == sourceOwner, scenario + ": original OLE owner retained during fixture setup");
             var nativeBefore = ReadNative(source, format);
             Check(nativeBefore.SequenceEqual(expectedGlobal), scenario + ": native projection independently verified");
-            // Recheck after native materialization to ensure that the live
+            // Recheck after native publication to ensure that the live
             // OLE object still exposes the intended unequal representations.
             var original = ReadFlatOle(format);
-            Check(original.Global.SequenceEqual(expectedGlobal) && original.Length == expectedStream.LongLength &&
+            Check(original.Global.SequenceEqual(expectedGlobal) && original.Length == expectedStream.LongLength && original.Position == expectedPosition &&
                 original.Stream.SequenceEqual(expectedStream), scenario + ": live OLE discrepancy survives native read");
             var owner = Native.GetClipboardOwner();
             var sequence = clipboard.Sequence;
@@ -260,7 +272,7 @@ internal static partial class Program
                 scenario + ": original owner, generation and native bytes unchanged");
             var after = ReadFlatOle(format);
             Check(after.Global.SequenceEqual(original.Global) && after.Length == original.Length &&
-                after.Stream.SequenceEqual(original.Stream),
+                after.Position == original.Position && after.Stream.SequenceEqual(original.Stream),
                 scenario + ": original OLE media and logical length unchanged");
         }
 
@@ -270,6 +282,9 @@ internal static partial class Program
         different[0] ^= 0xFF;
         VerifyUnequalFlat(new FixtureDataObject(format, bytes, TYMED.TYMED_HGLOBAL | TYMED.TYMED_ISTREAM,
             differingStream: true), bytes, different, "different stream bytes");
+
+        VerifyUnequalFlat(new FixtureDataObject(format, bytes, TYMED.TYMED_HGLOBAL | TYMED.TYMED_ISTREAM,
+            transferPosition: 60), bytes, bytes, "partial OLE transfer boundary", transferPosition: 60);
 
         foreach (var fixture in new[]
         {
@@ -293,7 +308,7 @@ internal static partial class Program
 
     // Inspect both actual OLE media independently of the production predicate.
     // Only synthetic test data is read or described by this fixture.
-    private static (byte[] Global, long Length, byte[] Stream) ReadFlatOle(uint format)
+    private static (byte[] Global, long Length, long Position, byte[] Stream) ReadFlatOle(uint format)
     {
         Marshal.ThrowExceptionForHR(Native.OleGetClipboard(out var data));
         try
@@ -337,7 +352,7 @@ internal static partial class Program
                     content.Write(buffer, 0, count);
                 }
                 Console.WriteLine($"OLE observed: allocation={global.Length}, logical length={stat.cbSize}, bytes read={content.Length}, returned position={transferPosition}");
-                return (global, stat.cbSize, content.ToArray());
+                return (global, stat.cbSize, transferPosition, content.ToArray());
             }
             finally
             {
@@ -353,7 +368,7 @@ internal static partial class Program
     // media without deserializing any managed clipboard object.
     [ComVisible(true)]
     private sealed class FixtureDataObject(uint id, byte[] bytes, TYMED media, int index = -1,
-        bool differingStream = false, int? streamLength = null) : OleDataObject
+        bool differingStream = false, int? streamLength = null, int? transferPosition = null) : OleDataObject
     {
         internal static FORMATETC Format(uint id, TYMED medium, int index = -1) => new()
         {
@@ -390,7 +405,7 @@ internal static partial class Program
                         stream.SetSize(length);
                         // IDataObject transfers through the position returned
                         // by GetData; return the complete logical stream.
-                        stream.Seek(length, 0, IntPtr.Zero);
+                        stream.Seek(transferPosition ?? length, 0, IntPtr.Zero);
                         medium = new STGMEDIUM { tymed = TYMED.TYMED_ISTREAM, unionmember = Marshal.GetComInterfaceForObject(stream, typeof(IStream)) };
                     }
                     finally { if (Marshal.IsComObject(stream)) Marshal.ReleaseComObject(stream); }
@@ -433,7 +448,7 @@ internal static partial class Program
                     stream.Seek(0, 0, IntPtr.Zero);
                     stream.Write(content, content.Length, IntPtr.Zero);
                     stream.SetSize(content.Length);
-                    stream.Seek(content.Length, 0, IntPtr.Zero);
+                    stream.Seek(transferPosition ?? content.Length, 0, IntPtr.Zero);
                 }
                 finally { if (Marshal.IsComObject(obj)) Marshal.ReleaseComObject(obj); }
                 return;
