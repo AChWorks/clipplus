@@ -11,6 +11,7 @@ internal static partial class Program
     private static void VerifyClipboardPreservation(nint source, HwndSource owner,
         WindowsClipboard sender, WindowsClipboard clipboard, ClipPayload rich)
     {
+        ProbeClipboardGeneration(source, owner);
         var targetProcess = (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
         var selected = ClipPayload.FromText("synthetic history selection");
         var format = Native.RegisterClipboardFormat("ClipPlus synthetic custom clipboard format");
@@ -237,6 +238,90 @@ internal static partial class Program
             }
             Check(true, "native preserved-paste transaction prepared");
         });
+    }
+
+    private static void ProbeClipboardGeneration(nint reader, HwndSource owner)
+    {
+        var immediate = Native.RegisterClipboardFormat("ClipPlus generation marker fixture");
+        var appended = Native.RegisterClipboardFormat("ClipPlus generation append fixture");
+        nint Handle(byte[] bytes)
+        {
+            var h = Native.GlobalAlloc(0x42, (nuint)bytes.Length);
+            if (h == 0) throw Native.Error("Generation probe allocation");
+            var p = Native.GlobalLock(h);
+            if (p == 0) throw Native.Error("Generation probe lock");
+            try { Marshal.Copy(bytes, 0, p, bytes.Length); }
+            finally { Native.GlobalUnlock(h); }
+            return h;
+        }
+        void Trace(string stage, bool locked = false)
+        {
+            var ids = new List<uint>();
+            if (locked)
+                for (uint id = Native.EnumClipboardFormats(0); id != 0; id = Native.EnumClipboardFormats(id))
+                    ids.Add(id);
+            Console.WriteLine($"GENERATION {stage}: seq={Native.GetClipboardSequenceNumber()}, formats={string.Join(",", ids)}");
+        }
+        var hook = new HwndSourceHook((nint hwnd, int message, nint wParam, nint lParam, ref bool handled) =>
+        {
+            if (message == Native.WmRenderFormat && (uint)wParam == 13)
+            {
+                Trace("render enter");
+                var h = Handle(Encoding.Unicode.GetBytes("generation fixture\0"));
+                if (Native.SetClipboardData(13, h) == 0)
+                {
+                    Native.GlobalFree(h);
+                    throw Native.Error("Generation render publication");
+                }
+                Trace("render exit");
+                handled = true;
+            }
+            return IntPtr.Zero;
+        });
+        owner.AddHook(hook);
+        try
+        {
+            Retry(() =>
+            {
+                if (!Native.OpenClipboard(owner.Handle)) throw Native.Error("Generation probe open");
+                try
+                {
+                    Trace("opened", true);
+                    if (!Native.EmptyClipboard()) throw Native.Error("Generation probe empty");
+                    Trace("emptied", true);
+                    var h = Handle(new byte[4]);
+                    if (Native.SetClipboardData(immediate, h) == 0) throw Native.Error("Generation immediate publish");
+                    Trace("immediate published", true);
+                    Native.SetClipboardData(13, 0);
+                    Trace("delayed registered", true);
+                }
+                finally { Native.CloseClipboard(); }
+                Trace("publication closed");
+            });
+            Retry(() =>
+            {
+                if (!Native.OpenClipboard(reader)) throw Native.Error("Generation reader open");
+                try
+                {
+                    Trace("reader opened", true);
+                    Check(Native.GetClipboardData(13) != 0, "generation probe delayed read");
+                    Trace("reader received", true);
+                    Check(Native.GetClipboardData(1) != 0, "generation probe synthesized read");
+                    Trace("reader synthesized", true);
+                }
+                finally { Native.CloseClipboard(); }
+                Trace("reader closed");
+            });
+            Retry(() => AddNativeFormat(reader, appended, new byte[4]));
+            Trace("same-owner append closed");
+            Retry(() =>
+            {
+                if (!Native.OpenClipboard(reader)) throw Native.Error("Generation append read");
+                try { Trace("same-owner append observed", true); }
+                finally { Native.CloseClipboard(); }
+            });
+        }
+        finally { owner.RemoveHook(hook); }
     }
 
     private static string ReadText(nint owner) => Encoding.Unicode.GetString(ReadNative(owner, 13)).TrimEnd('\0');
