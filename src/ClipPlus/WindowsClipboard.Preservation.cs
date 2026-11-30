@@ -100,8 +100,7 @@ internal sealed partial class WindowsClipboard
                 {
                     if (_preservation == operation)
                     {
-                        operation.Sequence = Sequence;
-                        operation.Formats = new HashSet<uint>(EnumerateLocked());
+                        RecordCommitLocked(operation);
                     }
                 }
                 return true;
@@ -216,9 +215,29 @@ internal sealed partial class WindowsClipboard
         }
         finally
         {
-            operation.Sequence = Sequence;
-            operation.Formats = new HashSet<uint>(EnumerateLocked());
+            if (_preservation == operation) RecordCommitLocked(operation);
         }
+    }
+
+    // On Windows, CloseClipboard adds the native conversion aliases to the
+    // inventory and advances the generation once per newly added format.
+    // Predict only that closed inventory from our locked publication; never
+    // adopt a generation sampled after releasing the lock. The Windows
+    // smoke suite exercises these actual native generation boundaries.
+    private void RecordCommitLocked(Preservation operation)
+    {
+        var formats = new HashSet<uint>(EnumerateLocked());
+        var count = formats.Count;
+        if (formats.Contains(1) || formats.Contains(7) || formats.Contains(13))
+            formats.UnionWith(new uint[] { 1, 7, 13, 16 }); // text and locale
+        if (formats.Contains(8) || formats.Contains(17))
+            formats.UnionWith(new uint[] { 2, 8, 9, 17 }); // bitmap, DIB, palette, DIBV5
+        else if (formats.Contains(2))
+            formats.UnionWith(new uint[] { 8, 17 });
+        if (formats.Contains(3) || formats.Contains(14))
+            formats.UnionWith(new uint[] { 3, 14 });
+        operation.Formats = formats;
+        operation.Sequence = unchecked(Sequence + (uint)(formats.Count - count));
     }
 
     private void Complete(Preservation operation)

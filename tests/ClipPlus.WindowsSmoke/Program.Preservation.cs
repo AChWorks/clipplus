@@ -61,6 +61,28 @@ internal static partial class Program
             Retry(() => Check(clipboard.RestorePreservedClipboard(), "multi-format read restores original"));
             Check(ReadText(source) == "multi-format original", "multi-format original retained");
 
+            // Native image formats have their own automatic close-time
+            // conversion aliases; verify the prediction on a real DIB.
+            var dib = new byte[44];
+            BitConverter.GetBytes(40).CopyTo(dib, 0);
+            BitConverter.GetBytes(1).CopyTo(dib, 4);
+            BitConverter.GetBytes(1).CopyTo(dib, 8);
+            BitConverter.GetBytes((ushort)1).CopyTo(dib, 12);
+            BitConverter.GetBytes((ushort)24).CopyTo(dib, 14);
+            BitConverter.GetBytes(4).CopyTo(dib, 20);
+            dib[40] = 0x77;
+            dib[41] = 0x55;
+            dib[42] = 0x33;
+            var imageChoice = new ClipPayload(new Dictionary<ClipFormat, byte[]> { [ClipFormat.Dib] = dib });
+            Retry(() => sender.Restore(ClipPayload.FromText("DIB selection original")));
+            Begin(imageChoice);
+            Console.WriteLine($"GENERATION DIB closed: seq={clipboard.Sequence}, current={clipboard.TemporaryClipboardCurrent}");
+            Check(clipboard.TemporaryClipboardCurrent, "DIB close synthesis generation expected");
+            clipboard.MarkPasteSent();
+            Check(ReadNative(source, 8).Take(dib.Length).SequenceEqual(dib), "native delayed DIB selection received");
+            Retry(() => Check(clipboard.RestorePreservedClipboard(), "DIB selection restores original"));
+            Check(ReadText(source) == "DIB selection original", "DIB selection retains original text");
+
             // Same-owner mutation: append a format without EmptyClipboard,
             // then request delayed text, then recover. The renderer must not
             // absorb that external generation or discard unread HTML.
