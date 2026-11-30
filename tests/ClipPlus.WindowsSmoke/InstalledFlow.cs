@@ -69,7 +69,12 @@ internal static partial class InstalledFlow
                 VerifyGeometry(popupHwnd, Preferences.Load(settings));
                 VerifyQuickRestart(popupHwnd, hwnd, settings);
                 SendKeys(KeyInput(0x1B), KeyInput(0x1B, true));
-                Console.WriteLine("PASS: restarted application restored saved position, width and height");
+                Wait(() => Native.GetForegroundWindow() != popupHwnd, "popup dismissed before restart preference test");
+                if (Preferences.Load(settings).PreserveClipboardAfterPaste)
+                    throw new InvalidOperationException("Unchecked preservation did not survive restart.");
+                SetPreservationViaTray(popupHwnd, settings, true);
+                SetPreservationViaTray(popupHwnd, settings, false);
+                Console.WriteLine("PASS: restarted application restored saved position, width, height and unchecked preservation");
                 return 0;
             }
 
@@ -139,6 +144,7 @@ internal static partial class InstalledFlow
             var lastCopy = "ClipPlus independent last copy " + Guid.NewGuid().ToString("N");
             clipboard.Restore(ClipPayload.FromText(lastCopy));
             Wait(() => FindMetadata(database, lastCopy) is not null, "distinct latest external Copy captured");
+            var historyIdentity = ClipboardHistoryIdentity(database);
             SetValue(Find("Search clipboard"), "Synthetic E2E title");
             SendKeys(KeyInput(0x0D), KeyInput(0x0D, true));
             Wait(() => Native.GetForegroundWindow() == hwnd && editor.Text == text, "original target received original text exactly once");
@@ -156,7 +162,12 @@ internal static partial class InstalledFlow
             Pump(TimeSpan.FromMilliseconds(300));
             if (editor.Text != text) throw new InvalidOperationException("Compact paste was duplicated or altered.");
             WaitForNativeClipboard(hwnd, lastCopy);
+            Pump(TimeSpan.FromMilliseconds(120));
+            if (ClipboardHistoryIdentity(database) != historyIdentity)
+                throw new InvalidOperationException("Temporary selection or recovery changed persistent history identity or recency.");
+            Console.WriteLine("PASS: temporary clipboard selection and restoration leave persistent history unchanged");
             VerifyQuickPanel(popupHwnd, target, editor, database, settings, text, shortcut);
+            VerifyPreservationPreference(popupHwnd, target, editor, database, settings, text, shortcut);
             using var identity = WindowsIdentity.GetCurrent();
             var elevated = new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
             Console.WriteLine($"PASS: installed end-to-end clipboard workflow ({shortcut}); target elevated={elevated}.");

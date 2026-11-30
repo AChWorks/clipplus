@@ -46,6 +46,8 @@ internal static class Native
     [DllImport("ole32.dll")]
     internal static extern nint OleDuplicateData(nint data, ushort format, uint flags);
     [DllImport("ole32.dll")]
+    internal static extern void ReleaseStgMedium(ref System.Runtime.InteropServices.ComTypes.STGMEDIUM medium);
+    [DllImport("ole32.dll")]
     internal static extern int OleGetClipboard([MarshalAs(UnmanagedType.Interface)] out System.Runtime.InteropServices.ComTypes.IDataObject data);
     [DllImport("gdi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     internal static extern nint CopyEnhMetaFile(nint metafile, string? fileName);

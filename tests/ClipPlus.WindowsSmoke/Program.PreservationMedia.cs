@@ -1,0 +1,246 @@
+using System;
+using System.Collections.Generic;
+using System.Collections.Specialized;
+using System.ComponentModel;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
+using System.Text;
+using System.Windows;
+using ClipPlus;
+using ClipPlus.Core;
+using OleDataObject = System.Runtime.InteropServices.ComTypes.IDataObject;
+using WpfDataObject = System.Windows.DataObject;
+
+internal static partial class Program
+{
+    [DllImport("ole32.dll")]
+    private static extern int OleSetClipboard([MarshalAs(UnmanagedType.Interface)] OleDataObject? data);
+    [DllImport("ole32.dll")]
+    private static extern int CreateStreamOnHGlobal(nint memory, [MarshalAs(UnmanagedType.Bool)] bool deleteOnRelease,
+        out IStream stream);
+    [DllImport("gdi32.dll")]
+    private static extern uint GetObjectType(nint handle);
+
+    private static void VerifyPreservationMedia(nint source, WindowsClipboard clipboard, ClipPayload selected, uint process)
+    {
+        void Begin()
+        {
+            Retry(() =>
+            {
+                for (var i = 0; ; i++)
+                {
+                    if (clipboard.BeginPreservedPaste(selected, process, () => true)) return;
+                    if (i >= 5) throw new InvalidOperationException("Media snapshot did not stabilize.");
+                }
+            });
+        }
+        void Restore()
+        {
+            clipboard.MarkPasteSent();
+            Check(ReadText(source) == selected.Text, "selected clip available over native media");
+            Retry(() => Check(clipboard.RestorePreservedClipboard(), "media original restored"));
+        }
+        var path = Path.Combine(Path.GetTempPath(), "ClipPlus synthetic file.txt");
+        var files = new StringCollection { path };
+        var rich = @"{\rtf1\ansi Synthetic rich fixture}";
+        var data = new WpfDataObject();
+        data.SetFileDropList(files);
+        data.SetData(DataFormats.Rtf, rich);
+        Retry(() => Clipboard.SetDataObject(data, true));
+        Begin();
+        Restore();
+        Check(Clipboard.GetFileDropList().Cast<string>().SequenceEqual(new[] { path }),
+            "static file list recovered through OLE consumer");
+        Check((Clipboard.GetData(DataFormats.Rtf) as string)?.TrimEnd('\0') == rich,
+            "registered rich format recovered through OLE consumer");
+        Check(Native.IsClipboardFormatAvailable(15), "native CF_HDROP remains available");
+
+        // Use a real GDI handle rather than a managed image surrogate.
+        using var bitmap = new Bitmap(4, 4);
+        bitmap.SetPixel(1, 2, System.Drawing.Color.OrangeRed);
+        var handle = bitmap.GetHbitmap();
+        try
+        {
+            Retry(() =>
+            {
+                if (!Native.OpenClipboard(source)) throw Native.Error("Open GDI fixture clipboard");
+                try
+                {
+                    if (!Native.EmptyClipboard()) throw Native.Error("Empty GDI fixture clipboard");
+                    if (Native.SetClipboardData(2, handle) == 0) throw Native.Error("Publish GDI bitmap");
+                    handle = 0;
+                }
+                finally { Native.CloseClipboard(); }
+            });
+        }
+        finally { if (handle != 0) Native.DeleteObject(handle); }
+        Begin();
+        nint failedHandle = 0;
+        try
+        {
+            clipboard.RestorePreservedClipboard((id, value) =>
+            {
+                if (id != 2) return Native.SetClipboardData(id, value);
+                failedHandle = value;
+                return 0;
+            });
+            throw new InvalidOperationException("GDI publication fault ignored.");
+        }
+        catch (Win32Exception) { }
+        Check(failedHandle != 0 && GetObjectType(failedHandle) == 0 && clipboard.PreservationPending,
+            "untransferred GDI clone freed after failure; original snapshot retained");
+        Retry(() => Check(clipboard.RestorePreservedClipboard(), "retry GDI restoration"));
+        Retry(() =>
+        {
+            if (!Native.OpenClipboard(source)) throw Native.Error("Open restored GDI bitmap");
+            try
+            {
+                var restored = Native.GetClipboardData(2);
+                Check(restored != 0 && GetObjectType(restored) == 7, "restored actual HBITMAP handle");
+                using var image = Image.FromHbitmap(restored);
+                Check(image.GetPixel(1, 2).ToArgb() == System.Drawing.Color.OrangeRed.ToArgb(),
+                    "GDI bitmap pixel preserved");
+            }
+            finally { Native.CloseClipboard(); }
+        });
+
+        var format = Native.RegisterClipboardFormat("ClipPlus flat OLE synthetic fixture");
+        var bytes = Encoding.UTF8.GetBytes("flat equivalent media fixture\0");
+        var equivalent = new FixtureDataObject(format, bytes, TYMED.TYMED_HGLOBAL | TYMED.TYMED_ISTREAM);
+        Marshal.ThrowExceptionForHR(OleSetClipboard(equivalent));
+        Begin();
+        Restore();
+        Check(ReadNative(source, format).Take(bytes.Length).SequenceEqual(bytes),
+            "equivalent flat OLE multi-medium native bytes restored");
+        Marshal.ThrowExceptionForHR(Native.OleGetClipboard(out var restoredOle));
+        try
+        {
+            var request = FixtureDataObject.Format(format, TYMED.TYMED_ISTREAM);
+            restoredOle.GetData(ref request, out var medium);
+            try
+            {
+                var obj = Marshal.GetObjectForIUnknown(medium.unionmember);
+                try
+                {
+                    var stream = (IStream)obj;
+                    stream.Seek(0, 0, IntPtr.Zero);
+                    var buffer = new byte[bytes.Length];
+                    stream.Read(buffer, buffer.Length, IntPtr.Zero);
+                    Check(buffer.SequenceEqual(bytes), "restored flat OLE IStream bytes agree");
+                }
+                finally { if (Marshal.IsComObject(obj)) Marshal.ReleaseComObject(obj); }
+            }
+            finally { Native.ReleaseStgMedium(ref medium); }
+        }
+        finally { if (Marshal.IsComObject(restoredOle)) Marshal.ReleaseComObject(restoredOle); }
+
+        foreach (var fixture in new[]
+        {
+            new FixtureDataObject(format, bytes, TYMED.TYMED_HGLOBAL | TYMED.TYMED_ISTREAM, differingStream: true),
+            new FixtureDataObject(Native.RegisterClipboardFormat("FileContents"), bytes, TYMED.TYMED_HGLOBAL, index: 0),
+            new FixtureDataObject(format, bytes, TYMED.TYMED_ISTREAM)
+        })
+        {
+            Marshal.ThrowExceptionForHR(OleSetClipboard(fixture));
+            var owner = Native.GetClipboardOwner();
+            try
+            {
+                clipboard.BeginPreservedPaste(selected, process, () => true);
+                throw new InvalidOperationException("Non-reconstructable OLE transfer accepted.");
+            }
+            catch (ClipboardPreservationException) { }
+            Check(!clipboard.PreservationPending && Native.GetClipboardOwner() == owner,
+                "non-equivalent, indexed or stream-only OLE transfer left untouched");
+        }
+        GC.KeepAlive(equivalent);
+    }
+
+    // Native OLE fixture offers equivalent or intentionally distinct flat
+    // media without deserializing any managed clipboard object.
+    [ComVisible(true)]
+    private sealed class FixtureDataObject(uint id, byte[] bytes, TYMED media, int index = -1,
+        bool differingStream = false) : OleDataObject
+    {
+        internal static FORMATETC Format(uint id, TYMED medium, int index = -1) => new()
+        {
+            cfFormat = unchecked((short)id), dwAspect = DVASPECT.DVASPECT_CONTENT,
+            lindex = index, tymed = medium, ptd = IntPtr.Zero
+        };
+
+        public int QueryGetData(ref FORMATETC format) =>
+            (ushort)format.cfFormat == id && format.lindex == index && (format.tymed & media) != 0 ? 0 : unchecked((int)0x80040064);
+
+        public void GetData(ref FORMATETC format, out STGMEDIUM medium)
+        {
+            Marshal.ThrowExceptionForHR(QueryGetData(ref format));
+            var global = Native.GlobalAlloc(0x42, (nuint)bytes.Length);
+            if (global == 0) throw Native.Error("Allocate OLE fixture");
+            try
+            {
+                var pointer = Native.GlobalLock(global);
+                if (pointer == 0) throw Native.Error("Lock OLE fixture");
+                var asStream = (format.tymed & TYMED.TYMED_HGLOBAL) == 0;
+                try
+                {
+                    Marshal.Copy(bytes, 0, pointer, bytes.Length);
+                    if (asStream && differingStream) Marshal.WriteByte(pointer, 0, (byte)(bytes[0] ^ 0xFF));
+                }
+                finally { Native.GlobalUnlock(global); }
+                if (asStream)
+                {
+                    Marshal.ThrowExceptionForHR(CreateStreamOnHGlobal(global, true, out var stream));
+                    global = 0;
+                    try
+                    {
+                        stream.SetSize(bytes.Length);
+                        stream.Seek(0, 0, IntPtr.Zero);
+                        medium = new STGMEDIUM { tymed = TYMED.TYMED_ISTREAM, unionmember = Marshal.GetComInterfaceForObject(stream, typeof(IStream)) };
+                    }
+                    finally { if (Marshal.IsComObject(stream)) Marshal.ReleaseComObject(stream); }
+                }
+                else
+                {
+                    medium = new STGMEDIUM { tymed = TYMED.TYMED_HGLOBAL, unionmember = global };
+                    global = 0;
+                }
+            }
+            finally { if (global != 0) Native.GlobalFree(global); }
+        }
+        public IEnumFORMATETC EnumFormatEtc(DATADIR direction) => direction == DATADIR.DATADIR_GET ?
+            new FormatEnumerator(new[] { Format(id, media, index) }) : new FormatEnumerator(Array.Empty<FORMATETC>());
+        public int GetCanonicalFormatEtc(ref FORMATETC input, out FORMATETC output)
+        { output = input; output.ptd = IntPtr.Zero; return 0x00040130; }
+        public void GetDataHere(ref FORMATETC format, ref STGMEDIUM medium) => throw NotImplemented();
+        public void SetData(ref FORMATETC format, ref STGMEDIUM medium, bool release) => throw NotImplemented();
+        public int DAdvise(ref FORMATETC format, ADVF flags, IAdviseSink sink, out int connection)
+        { connection = 0; return unchecked((int)0x80040003); }
+        public void DUnadvise(int connection) => throw NotImplemented();
+        public int EnumDAdvise(out IEnumSTATDATA enumerator)
+        { enumerator = null!; return unchecked((int)0x80040003); }
+        private static COMException NotImplemented() => new("Fixture operation unsupported", unchecked((int)0x80004001));
+    }
+
+    [ComVisible(true)]
+    private sealed class FormatEnumerator(FORMATETC[] values, int position = 0) : IEnumFORMATETC
+    {
+        private int _position = position;
+        public int Next(int count, FORMATETC[] formats, int[] fetched)
+        {
+            var n = 0;
+            while (n < count && _position < values.Length) formats[n++] = values[_position++];
+            if (fetched is not null && fetched.Length > 0) fetched[0] = n;
+            return n == count ? 0 : 1;
+        }
+        public int Skip(int count)
+        {
+            var skipped = Math.Min(count, values.Length - _position);
+            _position += skipped;
+            return skipped == count ? 0 : 1;
+        }
+        public int Reset() { _position = 0; return 0; }
+        public void Clone(out IEnumFORMATETC copy) => copy = new FormatEnumerator(values, _position);
+    }
+}

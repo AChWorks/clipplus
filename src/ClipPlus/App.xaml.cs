@@ -27,7 +27,7 @@ public partial class App : Application
     private System.Drawing.Icon? _trayIcon;
     private Forms.ToolStripMenuItem? _shortcutMenu;
     private DispatcherTimer? _retry;
-    private Task? _clipboardRecovery;
+    private Task<bool>? _clipboardRecovery;
     private uint? _capturedSequence;
     private int _captureAttempts;
     private bool _captureQueued, _pasting, _exiting, _ready;
@@ -412,8 +412,8 @@ public partial class App : Application
     private Task<bool> PasteQuickAsync(long id, Native.PasteTarget? target) =>
         PasteAsync(id, target, true);
 
-    // True means the intended target was validated and SendInput completed,
-    // not that an arbitrary external application acknowledged the paste.
+    // True means input was submitted to the validated target with no
+    // observed native publication failure. It is not a universal paste ACK.
     private async Task<bool> PasteAsync(long id, Native.PasteTarget? target, bool quick)
     {
         if (_pasting || _store is null || _clipboard is null || _popup is null) return false;
@@ -509,7 +509,17 @@ public partial class App : Application
             if (preserve) _clipboard.MarkPasteSent();
             Native.PasteKeys();
             sent = true;
-            return true;
+            if (!preserve) return true;
+            // Wait through observed rendering and the first recovery
+            // boundary before reporting success to the quick panel. A
+            // contended clipboard can continue recovery independently.
+            var completion = _clipboardRecovery = RecoverClipboardAsync(true);
+            if (await Task.WhenAny(completion, Task.Delay(1500)) != completion)
+            {
+                Report("Clipboard recovery is still pending. The paste could not be confirmed.");
+                return false;
+            }
+            return await completion;
         }
         catch (ClipboardPreservationException ex) { Report(ex.Message, ex); }
         catch (ClipboardRestoreException ex) { Report(ex.Message + " No paste was sent.", ex); }
@@ -523,7 +533,7 @@ public partial class App : Application
         return false;
     }
 
-    private async Task RecoverClipboardAsync(bool sent)
+    private async Task<bool> RecoverClipboardAsync(bool sent)
     {
         var clipboard = _clipboard!;
         if (sent)
@@ -532,7 +542,7 @@ public partial class App : Application
             // bounded because arbitrary applications need not read at all.
             // The settling interval permits multi-format paste consumers.
             var start = Native.GetTickCount64();
-            while (!_exiting && clipboard.TemporaryClipboardCurrent)
+            while (!_exiting && clipboard.TemporaryClipboardCurrent && clipboard.RenderFailure is null)
             {
                 var now = Native.GetTickCount64();
                 var read = clipboard.LastPasteRead;
@@ -543,12 +553,21 @@ public partial class App : Application
         var retryDelay = 40;
         var started = Native.GetTickCount64();
         var reported = false;
+        var renderReported = false;
+        void ReportRenderFailure()
+        {
+            if (renderReported || clipboard.RenderFailure is not { } failure) return;
+            renderReported = true;
+            Report("Could not supply the selected clipboard format to the target. Original clipboard recovery will be attempted.", failure);
+        }
         while (!_exiting && clipboard.PreservationPending)
         {
+            ReportRenderFailure();
             try
             {
                 clipboard.RestorePreservedClipboard();
-                return;
+                ReportRenderFailure();
+                return sent && clipboard.RenderFailure is null;
             }
             catch (Exception ex)
             {
@@ -562,6 +581,7 @@ public partial class App : Application
             await Task.Delay(retryDelay);
             retryDelay = Math.Min(retryDelay * 2, 250);
         }
+        return false;
     }
 
     private void SaveGeometry(PopupGeometry geometry, bool quick)

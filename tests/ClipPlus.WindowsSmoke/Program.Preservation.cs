@@ -16,9 +16,10 @@ internal static partial class Program
         var format = Native.RegisterClipboardFormat("ClipPlus synthetic custom clipboard format");
         var privateFormat = Native.RegisterClipboardFormat("ExcludeClipboardContentFromMonitorProcessing");
         var originalBytes = new byte[] { 17, 13, 4, 9 };
+        Func<uint, nint, nint>? renderPublish = null;
         var hook = new HwndSourceHook((nint hwnd, int message, nint wParam, nint lParam, ref bool handled) =>
         {
-            if (message == Native.WmRenderFormat) handled = clipboard.RenderTemporaryFormat((uint)wParam);
+            if (message == Native.WmRenderFormat) handled = clipboard.RenderTemporaryFormat((uint)wParam, renderPublish);
             return IntPtr.Zero;
         });
         owner.AddHook(hook);
@@ -44,6 +45,73 @@ internal static partial class Program
             Check(Native.IsClipboardFormatAvailable(privateFormat) &&
                 ReadNative(source, Native.RegisterClipboardFormat("CanUploadToCloudClipboard")).Take(4).SequenceEqual(new byte[4]),
                 "original privacy markers restored");
+
+            // Same-owner mutation: append a format without EmptyClipboard,
+            // then request delayed text, then recover. The renderer must not
+            // absorb that external generation or discard unread HTML.
+            Retry(() => sender.Restore(ClipPayload.FromText("same-owner original")));
+            Begin(rich);
+            clipboard.MarkPasteSent();
+            var ownerBefore = Native.GetClipboardOwner();
+            var sequenceBefore = clipboard.Sequence;
+            Retry(() => AddNativeFormat(source, format, originalBytes));
+            Check(Native.GetClipboardOwner() == ownerBefore &&
+                clipboard.Sequence != sequenceBefore, "same-owner external append changed generation");
+            Check(ReadText(source) == rich.Text, "delayed text remains available after external append");
+            Retry(() => Check(!clipboard.RestorePreservedClipboard(), "same-owner change forbids original replacement"));
+            Check(!clipboard.PreservationPending &&
+                ReadNative(source, format).Take(originalBytes.Length).SequenceEqual(originalBytes),
+                "same-owner external bytes survive subsequent delayed read and recovery");
+            Check(ReadNative(source, Native.RegisterClipboardFormat("HTML Format")).Take(rich.Formats[ClipFormat.Html].Length)
+                .SequenceEqual(rich.Formats[ClipFormat.Html]) &&
+                ReadNative(source, Native.RegisterClipboardFormat("PNG")).Take(rich.Formats[ClipFormat.Png].Length)
+                .SequenceEqual(rich.Formats[ClipFormat.Png]), "remaining advertised delayed formats materialized safely");
+
+            // Same-owner replacement of an already advertised pending format
+            // must not be overwritten while fulfilling another render.
+            Retry(() => sender.Restore(ClipPayload.FromText("replacement original")));
+            Begin(rich);
+            var externalHtml = Encoding.UTF8.GetBytes("external replacement HTML\0");
+            Retry(() => AddNativeFormat(source, Native.RegisterClipboardFormat("HTML Format"), externalHtml));
+            Check(ReadText(source) == rich.Text, "unrelated delayed read after same-format replacement");
+            Retry(() => Check(!clipboard.RestorePreservedClipboard(), "same-format replacement wins"));
+            Check(ReadNative(source, Native.RegisterClipboardFormat("HTML Format")).Take(externalHtml.Length)
+                .SequenceEqual(externalHtml), "external replacement remains byte-exact");
+
+            // A failed actual WM_RENDERFORMAT is distinct from successful
+            // input submission or initial registration.
+            Retry(() => sender.Restore(ClipPayload.FromText("render failure original")));
+            Begin();
+            clipboard.MarkPasteSent();
+            renderPublish = (_, _) => IntPtr.Zero;
+            try
+            {
+                if (!Native.OpenClipboard(source)) throw Native.Error("Open render failure fixture");
+                try { Check(Native.GetClipboardData(13) == 0, "actual delayed publication failure reached native reader"); }
+                finally { Native.CloseClipboard(); }
+                Check(clipboard.RenderFailure is not null && clipboard.LastPasteRead == 0,
+                    "delayed publication failure retained by transaction");
+            }
+            finally { renderPublish = null; }
+            Retry(() => Check(clipboard.RestorePreservedClipboard(), "restore original after actual render failure"));
+            Check(ReadText(source) == "render failure original", "render failure recovers original");
+
+            // Explicitly supplied ANSI can fail independently of Unicode.
+            // It must never be mistaken for an implicit conversion.
+            Retry(() => sender.Restore(ClipPayload.FromText("explicit Unicode original")));
+            if (!Native.OpenClipboard(source)) throw Native.Error("Open unavailable format fixture");
+            try
+            {
+                Native.SetLastError(0);
+                Native.SetClipboardData(1, 0); // source has no render handler
+                Check(Native.IsClipboardFormatAvailable(1), "explicit unavailable ANSI advertised");
+            }
+            finally { Native.CloseClipboard(); }
+            var unavailableOwner = Native.GetClipboardOwner();
+            try { clipboard.BeginPreservedPaste(selected, targetProcess, () => true); throw new InvalidOperationException("Failed explicit format was silently dropped."); }
+            catch (ClipboardPreservationException) { }
+            Check(!clipboard.PreservationPending && Native.GetClipboardOwner() == unavailableOwner &&
+                ReadText(source) == "explicit Unicode original", "unavailable alternate representation leaves original intact");
 
             // External Copy must win even if our restoration is pending.
             Retry(() => sender.Restore(ClipPayload.FromText("old original")));
@@ -124,6 +192,7 @@ internal static partial class Program
             Check(ReadText(source) == selected.Text, "selected clip pasted over OLE original");
             Retry(() => Check(clipboard.RestorePreservedClipboard(), "restore static OLE copy"));
             Check(ReadText(source) == "OLE original", "OLE Unicode available through native clipboard after restore");
+            VerifyPreservationMedia(source, clipboard, selected, targetProcess);
             Retry(() => sender.Restore(ClipPayload.FromText("normal smoke continuation")));
         }
         finally
@@ -132,8 +201,15 @@ internal static partial class Program
             owner.RemoveHook(hook);
         }
 
-        void Begin() => Retry(() => Check(clipboard.BeginPreservedPaste(selected, targetProcess, () => true),
-            "native preserved-paste transaction prepared"));
+        void Begin(ClipPayload? choice = null) => Retry(() =>
+        {
+            for (var attempt = 0; ; attempt++)
+            {
+                if (clipboard.BeginPreservedPaste(choice ?? selected, targetProcess, () => true)) break;
+                if (attempt >= 5) throw new InvalidOperationException("Preservation snapshot did not stabilize.");
+            }
+            Check(true, "native preserved-paste transaction prepared");
+        });
     }
 
     private static string ReadText(nint owner) => Encoding.Unicode.GetString(ReadNative(owner, 13)).TrimEnd('\0');

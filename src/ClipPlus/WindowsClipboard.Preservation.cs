@@ -27,7 +27,9 @@ internal sealed partial class WindowsClipboard
 
     internal bool PreservationPending => _preservation is not null;
     internal bool TemporaryClipboardCurrent =>
-        _preservation is { } operation && IsOwnContent && Sequence == operation.Sequence;
+        _preservation is { RestoreEligible: true } operation && IsOwnContent &&
+        Sequence == operation.Sequence;
+    internal Exception? RenderFailure { get; private set; }
     internal ulong LastPasteRead => _preservation?.LastRead ?? 0;
 
     internal bool BeginPreservedPaste(ClipPayload payload, Native.PasteTarget target,
@@ -37,6 +39,7 @@ internal sealed partial class WindowsClipboard
         Func<uint, nint, nint>? publish = null)
     {
         if (_preservation is not null) throw new InvalidOperationException("Clipboard preservation is already pending.");
+        RenderFailure = null;
         // OLE metadata is not transferable payload. Validate the public OLE
         // media before materializing them as ordinary native clipboard formats.
         // No COM object or source window pointer survives the replacement.
@@ -95,16 +98,15 @@ internal sealed partial class WindowsClipboard
                 }
                 finally
                 {
-                    if (_preservation == operation) operation.Sequence = Sequence;
+                    if (_preservation == operation)
+                    {
+                        operation.Sequence = Sequence;
+                        operation.Formats = new HashSet<uint>(EnumerateLocked());
+                    }
                 }
                 return true;
             }
-            finally
-            {
-                Native.CloseClipboard();
-                if (_preservation is { } operation && IsOwnContent)
-                    operation.Sequence = Sequence;
-            }
+            finally { Native.CloseClipboard(); }
         }
         finally
         {
@@ -124,24 +126,36 @@ internal sealed partial class WindowsClipboard
         }
     }
 
-    internal bool RenderTemporaryFormat(uint format)
+    internal bool RenderTemporaryFormat(uint format, Func<uint, nint, nint>? publish = null)
     {
         if (_preservation is not { Restoring: false } operation || !IsOwnContent ||
             !operation.Temporary.Contains(format)) return false;
         // WM_RENDERFORMAT is delivered while the reader holds the clipboard.
-        // Opening it here is forbidden by Win32.
-        operation.Temporary.Publish(format);
-        operation.Sequence = Sequence;
-        var reader = Native.GetOpenClipboardWindow();
-        Native.GetWindowThreadProcessId(reader, out var process);
-        if (operation.InputSent && (reader == 0 || process == operation.TargetProcess))
-            operation.LastRead = Native.GetTickCount64();
+        // Never absorb a preceding independent mutation into our generation.
+        // Even after restoration becomes ineligible, the owner must still
+        // fulfill valid requests for its outstanding delayed formats.
+        if (Sequence != operation.Sequence) operation.RestoreEligible = false;
+        try
+        {
+            operation.Temporary.Publish(format, publish);
+            if (operation.RestoreEligible) operation.Sequence = Sequence;
+            var reader = Native.GetOpenClipboardWindow();
+            Native.GetWindowThreadProcessId(reader, out var process);
+            if (operation.InputSent && (reader == 0 || process == operation.TargetProcess))
+                operation.LastRead = Native.GetTickCount64();
+        }
+        catch (Exception ex)
+        {
+            // The reader may have received no data; the input submission is
+            // not a successful observed paste. Recovery reports the failure.
+            RenderFailure ??= ex;
+        }
         return true;
     }
 
-    // False only when no temporary data remains to be restored. All checks
-    // protecting newer Copy operations are made under the same clipboard lock
-    // as EmptyClipboard, not in the caller's timer.
+    // False means recovery did not replace the current clipboard. In the
+    // same-owner case, complete remaining render obligations without writing
+    // over a format that another application has already supplied.
     internal bool RestorePreservedClipboard(Func<uint, nint, nint>? publish = null)
     {
         if (_preservation is not { } operation) return false;
@@ -153,19 +167,32 @@ internal sealed partial class WindowsClipboard
         Open();
         try
         {
-            if (!IsOwnContent || Sequence != operation.Sequence)
+            if (!IsOwnContent)
             {
+                Complete(operation);
+                return false;
+            }
+            if (Sequence != operation.Sequence ||
+                !operation.Formats.SetEquals(EnumerateLocked()))
+                operation.RestoreEligible = false;
+            if (!operation.RestoreEligible)
+            {
+                // GetClipboardData requests rendering only if needed. Never
+                // publish a saved handle over an already materialized external
+                // replacement. Keep pending resources if a read still fails.
+                foreach (var id in operation.Temporary.Ids.ToArray())
+                {
+                    if (Native.IsClipboardFormatAvailable(id) && Native.GetClipboardData(id) == 0)
+                        throw Native.Error("Finish delayed clipboard format without replacing newer data");
+                    operation.Temporary.Discard(id);
+                }
                 Complete(operation);
                 return false;
             }
             RestoreOriginalLocked(operation, publish);
             return true;
         }
-        finally
-        {
-            Native.CloseClipboard();
-            if (_preservation == operation && IsOwnContent) operation.Sequence = Sequence;
-        }
+        finally { Native.CloseClipboard(); }
     }
 
     private void RestoreOriginalLocked(Preservation operation, Func<uint, nint, nint>? publish = null)
@@ -190,6 +217,7 @@ internal sealed partial class WindowsClipboard
         finally
         {
             operation.Sequence = Sequence;
+            operation.Formats = new HashSet<uint>(EnumerateLocked());
         }
     }
 
@@ -206,7 +234,7 @@ internal sealed partial class WindowsClipboard
     private bool IsPolicy(uint id) => id == _exclude || id == _include || id == _viewerIgnore ||
         id == _formats[ClipFormat.NoCloudUpload];
 
-    private void SnapshotLocked(NativeFormats original, HashSet<uint>? oleFormats)
+    private static List<uint> EnumerateLocked()
     {
         var ids = new List<uint>();
         uint id = 0;
@@ -218,10 +246,15 @@ internal sealed partial class WindowsClipboard
             {
                 var error = Marshal.GetLastWin32Error();
                 if (error != 0) throw new Win32Exception(error, "EnumClipboardFormats");
-                break;
+                return ids;
             }
             ids.Add(id);
         }
+    }
+
+    private void SnapshotLocked(NativeFormats original, Dictionary<uint, byte[]?>? oleFormats)
+    {
+        var ids = EnumerateLocked();
         // An Explorer Cut can depend on live source-side delete-on-paste
         // coordination. Do not turn that operation into an unsafe imitation.
         if (ids.Contains(_preferredDropEffect))
@@ -235,21 +268,18 @@ internal sealed partial class WindowsClipboard
             if (format == _oleDataObject || format == _oleMetadata) continue;
             if (format == _fileContents || !NativeFormats.Supported(format)) throw Unsupported();
             var handle = Native.GetClipboardData(format);
-            if (handle == 0)
-            {
-                // Windows advertises implicit conversions. If a conversion
-                // cannot be materialized, its already copied native source
-                // remains available for Windows to synthesize again.
-                if (original.CanSynthesize(format)) continue;
-                throw Unsupported();
-            }
+            // Windows enumerates explicit and synthesized formats together.
+            // A failed read cannot tell us which representation was lost.
+            if (handle == 0) throw Unsupported();
+            if (oleFormats is not null && oleFormats.TryGetValue(format, out var expected) &&
+                expected is not null && !GlobalBytesEqual(handle, expected)) throw Unsupported();
             original.Add(format, NativeFormats.Copy(format, handle));
         }
-        if (oleFormats is not null && oleFormats.Any(format => !original.Contains(format) &&
-            !original.CanSynthesize(format))) throw Unsupported();
+        if (oleFormats is not null && oleFormats.Keys.Any(format => !original.Contains(format)))
+            throw Unsupported();
     }
 
-    private HashSet<uint> StaticOleFormats()
+    private Dictionary<uint, byte[]?> StaticOleFormats()
     {
         IDataObject? data = null;
         IEnumFORMATETC? enumerator = null;
@@ -257,7 +287,7 @@ internal sealed partial class WindowsClipboard
         {
             Marshal.ThrowExceptionForHR(Native.OleGetClipboard(out data));
             enumerator = data.EnumFormatEtc(DATADIR.DATADIR_GET);
-            var result = new HashSet<uint>();
+            var result = new Dictionary<uint, byte[]?>();
             var format = new FORMATETC[1];
             var fetched = new int[1];
             int hr;
@@ -271,11 +301,27 @@ internal sealed partial class WindowsClipboard
                     // Indexed data, device-specific data and non-native OLE
                     // media cannot be faithfully restored by SetClipboardData.
                     var medium = NativeFormats.Medium(id);
+                    // FORMATETC.tymed is a bitmask. Flat HGLOBAL and
+                    // IStream alternatives are preservable only when the
+                    // offered bytes agree. Indexed, device-specific, file
+                    // or structured/source-dependent media are not flattened.
+                    var flat = medium == TYMED.TYMED_HGLOBAL;
+                    var allowed = flat ? TYMED.TYMED_HGLOBAL | TYMED.TYMED_ISTREAM : medium;
                     if (item.ptd != IntPtr.Zero || item.lindex != -1 ||
-                        item.dwAspect != DVASPECT.DVASPECT_CONTENT || item.tymed != medium ||
-                        !NativeFormats.Supported(id) || id == _fileContents)
+                        item.dwAspect != DVASPECT.DVASPECT_CONTENT || (item.tymed & medium) == 0 ||
+                        (item.tymed & ~allowed) != 0 || !NativeFormats.Supported(id) || id == _fileContents)
                         throw Unsupported();
-                    result.Add(id);
+                    byte[]? expected = null;
+                    if (flat)
+                    {
+                        expected = ReadOleGlobal(data, item);
+                        if ((item.tymed & TYMED.TYMED_ISTREAM) != 0)
+                            VerifyOleStream(data, item, expected);
+                    }
+                    if (result.TryGetValue(id, out var previous) &&
+                        (previous is null ? expected is not null : expected is null || !previous.SequenceEqual(expected)))
+                        throw Unsupported();
+                    result[id] = expected;
                 }
                 finally
                 {
@@ -297,6 +343,90 @@ internal sealed partial class WindowsClipboard
         }
     }
 
+    private static byte[] ReadOleGlobal(IDataObject data, FORMATETC item)
+    {
+        item.tymed = TYMED.TYMED_HGLOBAL;
+        data.GetData(ref item, out var medium);
+        try
+        {
+            if (medium.tymed != TYMED.TYMED_HGLOBAL || medium.unionmember == IntPtr.Zero)
+                throw Unsupported();
+            var size = Native.GlobalSize(medium.unionmember);
+            if (size == 0 || size > (nuint)(int.MaxValue - 56)) throw Unsupported();
+            var pointer = Native.GlobalLock(medium.unionmember);
+            if (pointer == 0) throw Unsupported();
+            try
+            {
+                var bytes = new byte[(int)size];
+                Marshal.Copy(pointer, bytes, 0, bytes.Length);
+                return bytes;
+            }
+            finally { Native.GlobalUnlock(medium.unionmember); }
+        }
+        finally { Native.ReleaseStgMedium(ref medium); }
+    }
+
+    private static bool GlobalBytesEqual(nint handle, byte[] bytes)
+    {
+        if (Native.GlobalSize(handle) != (nuint)bytes.Length) return false;
+        var pointer = Native.GlobalLock(handle);
+        if (pointer == 0) return false;
+        try
+        {
+            var buffer = new byte[Math.Min(8192, bytes.Length)];
+            for (var offset = 0; offset < bytes.Length;)
+            {
+                var count = Math.Min(buffer.Length, bytes.Length - offset);
+                Marshal.Copy(IntPtr.Add(pointer, offset), buffer, 0, count);
+                for (var i = 0; i < count; i++)
+                    if (buffer[i] != bytes[offset + i]) return false;
+                offset += count;
+            }
+            return true;
+        }
+        finally { Native.GlobalUnlock(handle); }
+    }
+
+    private static void VerifyOleStream(IDataObject data, FORMATETC item, byte[] expected)
+    {
+        item.tymed = TYMED.TYMED_ISTREAM;
+        data.GetData(ref item, out var medium);
+        object? instance = null;
+        var read = Marshal.AllocCoTaskMem(sizeof(int));
+        try
+        {
+            if (medium.tymed != TYMED.TYMED_ISTREAM || medium.unionmember == IntPtr.Zero)
+                throw Unsupported();
+            instance = Marshal.GetObjectForIUnknown(medium.unionmember);
+            if (instance is not IStream stream) throw Unsupported();
+            stream.Seek(0, 0, IntPtr.Zero);
+            var buffer = new byte[Math.Min(8192, expected.Length)];
+            var offset = 0;
+            while (true)
+            {
+                Marshal.WriteInt32(read, 0);
+                stream.Read(buffer, buffer.Length, read);
+                var count = Marshal.ReadInt32(read);
+                if (count < 0 || count > buffer.Length || count > expected.Length - offset)
+                    throw Unsupported();
+                if (count == 0) break;
+                for (var i = 0; i < count; i++)
+                    if (buffer[i] != expected[offset + i]) throw Unsupported();
+                offset += count;
+            }
+            // HGLOBAL allocations can include zero-initialized alignment
+            // padding. No nonzero data may be lost by a shorter flat stream.
+            for (; offset < expected.Length; offset++)
+                if (expected[offset] != 0) throw Unsupported();
+        }
+        finally
+        {
+            Marshal.FreeCoTaskMem(read);
+            if (instance is not null && Marshal.IsComObject(instance)) Marshal.ReleaseComObject(instance);
+            Native.ReleaseStgMedium(ref medium);
+        }
+    }
+
     private static ClipboardPreservationException Unsupported() => new();
 
     private sealed class Preservation(NativeFormats original, NativeFormats temporary, uint targetProcess, uint sequence)
@@ -305,6 +435,8 @@ internal sealed partial class WindowsClipboard
         internal NativeFormats Temporary { get; } = temporary;
         internal uint TargetProcess { get; } = targetProcess;
         internal uint Sequence { get; set; } = sequence;
+        internal HashSet<uint> Formats { get; set; } = new();
+        internal bool RestoreEligible { get; set; } = true;
         internal bool InputSent { get; set; }
         internal bool Restoring { get; set; }
         internal ulong LastRead { get; set; }
@@ -356,15 +488,6 @@ internal sealed partial class WindowsClipboard
             _ => TYMED.TYMED_HGLOBAL
         };
 
-        internal bool CanSynthesize(uint id) => id switch
-        {
-            1 or 7 or 13 => Contains(1) || Contains(7) || Contains(13),
-            2 or 8 or 17 => Contains(2) || Contains(8) || Contains(17),
-            9 => Contains(8) || Contains(17),
-            3 or 14 => Contains(3) || Contains(14),
-            _ => false
-        };
-
         internal static nint Copy(uint id, nint handle)
         {
             var format = BaseFormat(id);
@@ -374,28 +497,38 @@ internal sealed partial class WindowsClipboard
             return copy;
         }
 
+        internal void Discard(uint id)
+        {
+            var index = _handles.FindIndex(pair => pair.Key == id);
+            if (index < 0) return; // rendered reentrantly by GetClipboardData
+            Free(_handles[index]);
+            _handles.RemoveAt(index);
+        }
+
+        private static void Free(KeyValuePair<uint, nint> pair)
+        {
+            var handle = pair.Value;
+            switch (BaseFormat(pair.Key))
+            {
+                case 2:
+                case 9: Native.DeleteObject(handle); break;
+                case 14: Native.DeleteEnhMetaFile(handle); break;
+                case 3:
+                    var pointer = Native.GlobalLock(handle);
+                    if (pointer != 0)
+                    {
+                        try { Native.DeleteMetaFile(Marshal.ReadIntPtr(pointer, IntPtr.Size == 8 ? 16 : 12)); }
+                        finally { Native.GlobalUnlock(handle); }
+                    }
+                    Native.GlobalFree(handle);
+                    break;
+                default: Native.GlobalFree(handle); break;
+            }
+        }
+
         public void Dispose()
         {
-            foreach (var pair in _handles)
-            {
-                var handle = pair.Value;
-                switch (BaseFormat(pair.Key))
-                {
-                    case 2:
-                    case 9: Native.DeleteObject(handle); break;
-                    case 14: Native.DeleteEnhMetaFile(handle); break;
-                    case 3:
-                        var pointer = Native.GlobalLock(handle);
-                        if (pointer != 0)
-                        {
-                            try { Native.DeleteMetaFile(Marshal.ReadIntPtr(pointer, IntPtr.Size == 8 ? 16 : 12)); }
-                            finally { Native.GlobalUnlock(handle); }
-                        }
-                        Native.GlobalFree(handle);
-                        break;
-                    default: Native.GlobalFree(handle); break;
-                }
-            }
+            foreach (var pair in _handles) Free(pair);
             _handles.Clear();
         }
     }
