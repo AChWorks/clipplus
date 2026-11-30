@@ -46,6 +46,20 @@ internal static partial class Program
                 ReadNative(source, Native.RegisterClipboardFormat("CanUploadToCloudClipboard")).Take(4).SequenceEqual(new byte[4]),
                 "original privacy markers restored");
 
+            Retry(() => sender.Restore(ClipPayload.FromText("multi-format original")));
+            Begin(rich);
+            clipboard.MarkPasteSent();
+            Check(ReadNative(source, Native.RegisterClipboardFormat("CanIncludeInClipboardHistory")).Take(4).SequenceEqual(new byte[4]) &&
+                ReadNative(source, Native.RegisterClipboardFormat("CanUploadToCloudClipboard")).Take(4).SequenceEqual(new byte[4]) &&
+                Native.IsClipboardFormatAvailable(privateFormat), "temporary clipboard excludes native history and cloud");
+            Check(ReadText(source) == rich.Text &&
+                ReadNative(source, Native.RegisterClipboardFormat("HTML Format")).Take(rich.Formats[ClipFormat.Html].Length)
+                    .SequenceEqual(rich.Formats[ClipFormat.Html]) &&
+                ReadNative(source, Native.RegisterClipboardFormat("PNG")).Take(rich.Formats[ClipFormat.Png].Length)
+                    .SequenceEqual(rich.Formats[ClipFormat.Png]), "target consumes multiple actual delayed formats");
+            Retry(() => Check(clipboard.RestorePreservedClipboard(), "multi-format read restores original"));
+            Check(ReadText(source) == "multi-format original", "multi-format original retained");
+
             // Same-owner mutation: append a format without EmptyClipboard,
             // then request delayed text, then recover. The renderer must not
             // absorb that external generation or discard unread HTML.
@@ -181,6 +195,19 @@ internal static partial class Program
             catch (ClipboardPreservationException) { }
             Check(!clipboard.PreservationPending && clipboard.Sequence == sequence &&
                 ReadText(source) == "cut fixture", "live cut is rejected without replacing original");
+
+            Retry(() => sender.Restore(ClipPayload.FromText("owner display fixture")));
+            if (!Native.OpenClipboard(source)) throw Native.Error("Open owner-display fixture");
+            try
+            {
+                Native.SetClipboardData(0x80, 0);
+                Check(Native.IsClipboardFormatAvailable(0x80), "owner-display format advertised");
+            }
+            finally { Native.CloseClipboard(); }
+            try { clipboard.BeginPreservedPaste(selected, targetProcess, () => true); throw new InvalidOperationException("Owner display should not be replaced."); }
+            catch (ClipboardPreservationException) { }
+            Check(!clipboard.PreservationPending && ReadText(source) == "owner display fixture",
+                "unsupported native owner-display content not replaced");
 
             // A normal WPF/OLE copy must be preserved without retaining an
             // old live source pointer. Include an extra registered format.

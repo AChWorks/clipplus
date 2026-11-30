@@ -61,7 +61,7 @@ internal static partial class Program
         // Use a real GDI handle rather than a managed image surrogate.
         using var bitmap = new Bitmap(4, 4);
         bitmap.SetPixel(1, 2, System.Drawing.Color.OrangeRed);
-        var handle = bitmap.GetHbitmap();
+        nint handle = bitmap.GetHbitmap();
         try
         {
             Retry(() =>

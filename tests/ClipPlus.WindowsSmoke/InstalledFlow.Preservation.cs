@@ -26,7 +26,7 @@ internal static partial class InstalledFlow
     private static AutomationElement? ShellControl(Func<AutomationElement, bool> predicate)
     {
         // Only the notification-area roots, not an exhaustive desktop search.
-        var roots = AutomationElement.RootElement.FindAll(TreeScope.Children, Condition.TrueCondition);
+        var roots = AutomationElement.RootElement.FindAll(TreeScope.Children, System.Windows.Automation.Condition.TrueCondition);
         foreach (AutomationElement root in roots)
         {
             try
@@ -34,7 +34,7 @@ internal static partial class InstalledFlow
                 var name = root.Current.ClassName;
                 if (name != "Shell_TrayWnd" && name != "Shell_SecondaryTrayWnd" &&
                     name != "NotifyIconOverflowWindow" && name != "TopLevelWindowForOverflowXamlIsland") continue;
-                foreach (AutomationElement item in root.FindAll(TreeScope.Descendants, Condition.TrueCondition))
+                foreach (AutomationElement item in root.FindAll(TreeScope.Descendants, System.Windows.Automation.Condition.TrueCondition))
                     if (!item.Current.IsOffscreen && !item.Current.BoundingRectangle.IsEmpty && predicate(item))
                         return item;
             }
