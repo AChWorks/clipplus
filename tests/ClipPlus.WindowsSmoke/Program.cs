@@ -119,6 +119,8 @@ internal static partial class Program
                 Check(captured is null, $"privacy marker ignored: {marker}");
             }
 
+            VerifyClipboardPreservation(first.Handle, second, sender, receiver, payload);
+
             Check(Marshal.SizeOf<Native.Input>() == (IntPtr.Size == 8 ? 40 : 28), "SendInput native structure size");
             using (var shortcuts = new ShortcutManager(second.Handle))
             {

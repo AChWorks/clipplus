@@ -13,7 +13,7 @@ internal sealed class ClipboardRestoreException : Exception
             : "Clipboard restore failed. Clipboard contents may be incomplete; the saved clip is unchanged.", cause) { }
 }
 
-internal sealed class WindowsClipboard
+internal sealed partial class WindowsClipboard
 {
     private readonly nint _hwnd;
     private readonly Dictionary<ClipFormat, uint> _formats = new()

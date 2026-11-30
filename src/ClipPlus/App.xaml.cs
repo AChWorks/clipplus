@@ -27,6 +27,7 @@ public partial class App : Application
     private System.Drawing.Icon? _trayIcon;
     private Forms.ToolStripMenuItem? _shortcutMenu;
     private DispatcherTimer? _retry;
+    private Task? _clipboardRecovery;
     private uint? _capturedSequence;
     private int _captureAttempts;
     private bool _captureQueued, _pasting, _exiting, _ready;
@@ -134,6 +135,15 @@ public partial class App : Application
         };
         floating.Click += (_, _) => Dispatcher.BeginInvoke(new Action(() => ChangeQuickBehavior(true)));
         expanded.Click += (_, _) => Dispatcher.BeginInvoke(new Action(() => ChangeQuickBehavior(false)));
+        var preserve = new Forms.ToolStripMenuItem("Preserve clipboard after paste") { CheckOnClick = false };
+        menu.Items.Add(preserve);
+        menu.Opening += (_, _) => preserve.Checked = _preferences.PreserveClipboardAfterPaste;
+        preserve.Click += (_, _) => Dispatcher.BeginInvoke(new Action(() =>
+        {
+            _preferences = _preferences with { PreserveClipboardAfterPaste = !_preferences.PreserveClipboardAfterPaste };
+            preserve.Checked = _preferences.PreserveClipboardAfterPaste;
+            SavePreferences();
+        }));
         var automatic = new Forms.ToolStripMenuItem("Start with Windows") { CheckOnClick = false };
         var mode = new Forms.ToolStripMenuItem("Startup privileges");
         var normal = new Forms.ToolStripMenuItem("Normal");
@@ -215,7 +225,19 @@ public partial class App : Application
         })));
         menu.Items.Add(new Forms.ToolStripMenuItem("ClipPlus " + typeof(App).Assembly.GetName().Version) { Enabled = false });
         menu.Items.Add(new Forms.ToolStripSeparator());
-        menu.Items.Add("Exit", null, (_, _) => Dispatcher.BeginInvoke(new Action(() => Shutdown())));
+        menu.Items.Add("Exit", null, (_, _) => Dispatcher.BeginInvoke(new Action(async () =>
+        {
+            // Do not discard a RAM-only snapshot during an ordinary tray exit.
+            if (_clipboardRecovery is { IsCompleted: false } recovery)
+            {
+                if (await Task.WhenAny(recovery, Task.Delay(1000)) != recovery)
+                {
+                    Report("Clipboard recovery is still pending. Try Exit again when the clipboard is available.");
+                    return;
+                }
+            }
+            Shutdown();
+        })));
         // Select the small native ICO frame instead of scaling the default frame.
         using (var iconStream = GetResourceStream(new Uri("pack://application:,,,/Assets/ClipPlus.ico")).Stream)
         using (var icon = new System.Drawing.Icon(iconStream, Forms.SystemInformation.SmallIconSize))
@@ -294,7 +316,18 @@ public partial class App : Application
 
     private nint WindowMessage(nint hwnd, int message, nint wParam, nint lParam, ref bool handled)
     {
-        if (message == Native.WmClipboardUpdate)
+        if (message == Native.WmRenderFormat && _clipboard is not null)
+        {
+            try { handled = _clipboard.RenderTemporaryFormat((uint)wParam); }
+            catch (Exception ex) { Log("Render temporary clipboard format", ex); handled = true; }
+        }
+        else if (message == Native.WmRenderAllFormats && _clipboard?.PreservationPending == true)
+        {
+            try { _clipboard.RestorePreservedClipboard(); }
+            catch (Exception ex) { Log("Restore clipboard before owner destruction", ex); }
+            handled = true;
+        }
+        else if (message == Native.WmClipboardUpdate)
         {
             QueueCapture();
             handled = true;
@@ -385,8 +418,18 @@ public partial class App : Application
     {
         if (_pasting || _store is null || _clipboard is null || _popup is null) return false;
         _pasting = true;
+        var sent = false;
         try
         {
+            // A second quick paste is allowed once the previous input was
+            // sent, but it must never snapshot our temporary selected clip.
+            if (_clipboardRecovery is { IsCompleted: false } recovery &&
+                await Task.WhenAny(recovery, Task.Delay(1000)) != recovery)
+            {
+                Report("The previous clipboard recovery is still pending. Try again when the clipboard is available.");
+                return false;
+            }
+            var preserve = target is not null && _preferences.PreserveClipboardAfterPaste;
             var payload = _store.Read(id);
             if (payload is null) { Report("This item is no longer available."); return false; }
             var ownWindow = _popup.Handle;
@@ -428,11 +471,24 @@ public partial class App : Application
                     Report("Paste canceled because the active application changed.");
                     return false;
                 }
-                try { _clipboard.Restore(payload); break; }
-                catch (Win32Exception ex) when (WindowsClipboard.IsBusy(ex) && attempt < 5)
+                try
                 {
-                    await Task.Delay(40);
+                    if (!preserve)
+                    {
+                        _clipboard.Restore(payload);
+                        break;
+                    }
+                    if (_clipboard.BeginPreservedPaste(payload, target!, () =>
+                        target!.IsForeground && !Native.ModifiersDown && !Native.Down(0x0D))) break;
+                    if (attempt >= 5)
+                    {
+                        Report("Paste canceled because the clipboard or active application changed.");
+                        return false;
+                    }
                 }
+                catch (Win32Exception ex) when (WindowsClipboard.IsBusy(ex) && attempt < 5 &&
+                    !_clipboard.PreservationPending) { }
+                await Task.Delay(40);
             }
             if (target is null)
             {
@@ -441,16 +497,71 @@ public partial class App : Application
             }
             if (!target.IsForeground || Native.ModifiersDown || Native.Down(0x0D))
             {
-                Report("Clipboard restored, but the active application changed. Paste manually.");
+                Report(preserve ? "Paste canceled because the active application changed." :
+                    "Clipboard restored, but the active application changed. Paste manually.");
                 return false;
             }
+            if (preserve && !_clipboard.TemporaryClipboardCurrent)
+            {
+                Report("Paste canceled because the clipboard changed.");
+                return false;
+            }
+            if (preserve) _clipboard.MarkPasteSent();
             Native.PasteKeys();
+            sent = true;
             return true;
         }
+        catch (ClipboardPreservationException ex) { Report(ex.Message, ex); }
         catch (ClipboardRestoreException ex) { Report(ex.Message + " No paste was sent.", ex); }
         catch (Exception ex) { Report("Could not complete paste. Check the target application and clipboard.", ex); }
-        finally { _pasting = false; }
+        finally
+        {
+            _pasting = false;
+            if (_clipboard.PreservationPending && (_clipboardRecovery is null || _clipboardRecovery.IsCompleted))
+                _clipboardRecovery = RecoverClipboardAsync(sent);
+        }
         return false;
+    }
+
+    private async Task RecoverClipboardAsync(bool sent)
+    {
+        var clipboard = _clipboard!;
+        if (sent)
+        {
+            // Prefer observed target/native read activity; the fallback is
+            // bounded because arbitrary applications need not read at all.
+            // The settling interval permits multi-format paste consumers.
+            var start = Native.GetTickCount64();
+            while (!_exiting && clipboard.TemporaryClipboardCurrent)
+            {
+                var now = Native.GetTickCount64();
+                var read = clipboard.LastPasteRead;
+                if (now - start >= 800 || (read != 0 && now - start >= 80 && now - read >= 40)) break;
+                await Task.Delay(20);
+            }
+        }
+        var retryDelay = 40;
+        var started = Native.GetTickCount64();
+        var reported = false;
+        while (!_exiting && clipboard.PreservationPending)
+        {
+            try
+            {
+                clipboard.RestorePreservedClipboard();
+                return;
+            }
+            catch (Exception ex)
+            {
+                if (!reported && (ex is not Win32Exception error || !WindowsClipboard.IsBusy(error) ||
+                    Native.GetTickCount64() - started >= 1000))
+                {
+                    Report("Original clipboard recovery is pending. ClipPlus will retry without overwriting newer copies.", ex);
+                    reported = true;
+                }
+            }
+            await Task.Delay(retryDelay);
+            retryDelay = Math.Min(retryDelay * 2, 250);
+        }
     }
 
     private void SaveGeometry(PopupGeometry geometry, bool quick)
@@ -517,6 +628,11 @@ public partial class App : Application
     {
         _exiting = true;
         _retry?.Stop();
+        if (_clipboard?.PreservationPending == true)
+        {
+            try { _clipboard.RestorePreservedClipboard(); }
+            catch (Exception ex) { Log("Final clipboard recovery", ex); }
+        }
         _shortcut?.Dispose();
         if (_messages is not null)
         {

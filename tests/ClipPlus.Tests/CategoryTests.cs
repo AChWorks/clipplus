@@ -46,6 +46,7 @@ public sealed class CategoryTests
             Assert.Equal(new PopupGeometry(360, 650, new WindowPosition(-400, 50)), original.Geometry(false));
             Assert.Equal(new PopupGeometry(260, 420, null), original.Geometry(true));
             Assert.True(original.AutoCollapseQuickPanel);
+            Assert.True(original.PreserveClipboardAfterPaste);
             Assert.Null(original.FloatingPosition);
 
             // Existing v0.2.2 settings already contain independent quick
@@ -71,7 +72,7 @@ public sealed class CategoryTests
             Assert.Equal(previous.Geometry(true), normalOnly.Geometry(true));
             var updated = normalOnly.WithGeometry(quick, true) with
             {
-                AutoCollapseQuickPanel = false, FloatingPosition = new WindowPosition(-120, 800)
+                PreserveClipboardAfterPaste = false, AutoCollapseQuickPanel = false, FloatingPosition = new WindowPosition(-120, 800)
             };
             Assert.Equal(normal, updated.Geometry(false));
             Assert.Equal(quick, updated.Geometry(true));

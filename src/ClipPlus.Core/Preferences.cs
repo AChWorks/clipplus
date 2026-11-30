@@ -23,6 +23,7 @@ public sealed record Preferences
     public PopupGeometry QuickPanel { get; init; } = new(DefaultQuickWidth, 420, null);
     public bool AutoCollapseQuickPanel { get; init; } = true;
     public WindowPosition? FloatingPosition { get; init; }
+    public bool PreserveClipboardAfterPaste { get; init; } = true;
     public bool CompactView { get; init; }
     public long? ActiveView { get; init; }
     public double WindowWidth { get; init; } = DefaultNormalWidth;

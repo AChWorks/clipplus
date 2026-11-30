@@ -7,6 +7,8 @@ namespace ClipPlus;
 internal static class Native
 {
     internal const int WmClipboardUpdate = 0x031D;
+    internal const int WmRenderFormat = 0x0305;
+    internal const int WmRenderAllFormats = 0x0306;
     internal const int WmHotkey = 0x0312;
     internal const int WmOpenPopup = 0x8001;
     internal const int WmShortcutFault = 0x8002;
@@ -35,6 +37,27 @@ internal static class Native
     internal static extern nint GetClipboardOwner();
     [DllImport("user32.dll")]
     internal static extern uint GetClipboardSequenceNumber();
+    [DllImport("user32.dll", SetLastError = true)]
+    internal static extern uint EnumClipboardFormats(uint format);
+    [DllImport("user32.dll")]
+    internal static extern nint GetOpenClipboardWindow();
+    [DllImport("kernel32.dll")]
+    internal static extern void SetLastError(uint error);
+    [DllImport("ole32.dll")]
+    internal static extern nint OleDuplicateData(nint data, ushort format, uint flags);
+    [DllImport("ole32.dll")]
+    internal static extern int OleGetClipboard([MarshalAs(UnmanagedType.Interface)] out System.Runtime.InteropServices.ComTypes.IDataObject data);
+    [DllImport("gdi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    internal static extern nint CopyEnhMetaFile(nint metafile, string? fileName);
+    [DllImport("gdi32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool DeleteEnhMetaFile(nint metafile);
+    [DllImport("gdi32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool DeleteMetaFile(nint metafile);
+    [DllImport("gdi32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    internal static extern bool DeleteObject(nint handle);
     [DllImport("user32.dll", SetLastError = true)]
     internal static extern nint GetClipboardData(uint format);
     [DllImport("user32.dll", SetLastError = true)]

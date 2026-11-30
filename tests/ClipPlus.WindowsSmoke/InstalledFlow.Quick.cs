@@ -124,6 +124,29 @@ internal static partial class InstalledFlow
             throw new InvalidOperationException("Expanded panel does not fit the floating anchor's monitor work area.");
     }
 
+    private static void WaitForNativeClipboard(nint owner, string expected)
+    {
+        Wait(() =>
+        {
+            if (!Native.OpenClipboard(owner)) return false;
+            try
+            {
+                // Do not render the selected temporary clipboard in a poll.
+                // The exclude marker belongs only to the temporary selection
+                // in these fixtures; wait for the real restoration first.
+                if (Native.IsClipboardFormatAvailable(Native.RegisterClipboardFormat("ExcludeClipboardContentFromMonitorProcessing")))
+                    return false;
+                var handle = Native.GetClipboardData(13);
+                if (handle == 0) return false;
+                var pointer = Native.GlobalLock(handle);
+                if (pointer == 0) return false;
+                try { return Marshal.PtrToStringUni(pointer) == expected; }
+                finally { Native.GlobalUnlock(handle); }
+            }
+            finally { Native.CloseClipboard(); }
+        }, "native clipboard recovered previous Copy");
+    }
+
     private static void QuickFocus(Window window, TextBox editor)
     {
         window.Activate();
@@ -218,6 +241,10 @@ internal static partial class InstalledFlow
         if (editor.Text != secondary || Native.GetForegroundWindow() != hwnd || !Native.IsNoActivate(popup))
             throw new InvalidOperationException("Quick search reset stole focus, duplicated paste or did not restore passive activation.");
 
+        WaitForNativeClipboard(hwnd, unrelated);
+        SendKeys(KeyInput(Native.VkControl), KeyInput(Native.VkV), KeyInput(Native.VkV, true), KeyInput(Native.VkControl, true));
+        Wait(() => editor.Text == secondary + unrelated, "quick pointer paste preserved actual Ctrl+V content");
+
         // Exercise the actual keyboard route separately from pointer paste.
         // Both pins match this query, but the title match ranks first.
         editor.Clear();
@@ -252,6 +279,8 @@ internal static partial class InstalledFlow
             QuickPasteEvidence(popup, hwnd, editor, original, title, clipboard);
             throw;
         }
+
+        WaitForNativeClipboard(hwnd, unrelated);
 
         // A second independently running editor process exercises both HWND
         // and process identity changes, rather than a second window in this process.

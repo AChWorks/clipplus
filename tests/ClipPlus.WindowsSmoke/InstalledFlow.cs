@@ -136,10 +136,17 @@ internal static partial class InstalledFlow
                 try { return AutomationElement.FocusedElement?.Current.Name == "Search clipboard"; }
                 catch (ElementNotAvailableException) { return false; }
             }, "search focus restored after editing");
+            var lastCopy = "ClipPlus independent last copy " + Guid.NewGuid().ToString("N");
+            clipboard.Restore(ClipPayload.FromText(lastCopy));
+            Wait(() => FindMetadata(database, lastCopy) is not null, "distinct latest external Copy captured");
+            SetValue(Find("Search clipboard"), "Synthetic E2E title");
             SendKeys(KeyInput(0x0D), KeyInput(0x0D, true));
             Wait(() => Native.GetForegroundWindow() == hwnd && editor.Text == text, "original target received original text exactly once");
             Pump(TimeSpan.FromMilliseconds(300));
             if (editor.Text != text) throw new InvalidOperationException("Paste was duplicated or altered.");
+            WaitForNativeClipboard(hwnd, lastCopy);
+            SendKeys(KeyInput(Native.VkControl), KeyInput(Native.VkV), KeyInput(Native.VkV, true), KeyInput(Native.VkControl, true));
+            Wait(() => editor.Text == text + lastCopy, "actual Ctrl+V uses preserved previous Copy");
             editor.Clear();
             SendShortcut(shortcut);
             Wait(() => Native.GetForegroundWindow() == popupHwnd, "compact popup reopened");
@@ -148,6 +155,7 @@ internal static partial class InstalledFlow
             Wait(() => Native.GetForegroundWindow() == hwnd && editor.Text == text, "compact paste action restored original target and payload");
             Pump(TimeSpan.FromMilliseconds(300));
             if (editor.Text != text) throw new InvalidOperationException("Compact paste was duplicated or altered.");
+            WaitForNativeClipboard(hwnd, lastCopy);
             VerifyQuickPanel(popupHwnd, target, editor, database, settings, text, shortcut);
             using var identity = WindowsIdentity.GetCurrent();
             var elevated = new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
