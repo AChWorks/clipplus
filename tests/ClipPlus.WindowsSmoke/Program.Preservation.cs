@@ -19,7 +19,7 @@ internal static partial class Program
         var hook = new HwndSourceHook((nint hwnd, int message, nint wParam, nint lParam, ref bool handled) =>
         {
             if (message == Native.WmRenderFormat) handled = clipboard.RenderTemporaryFormat((uint)wParam);
-            return 0;
+            return IntPtr.Zero;
         });
         owner.AddHook(hook);
         try
