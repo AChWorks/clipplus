@@ -44,6 +44,16 @@ internal static partial class Program
                 }
             });
         }
+        void SetOleClipboard(OleDataObject value)
+        {
+            Retry(() =>
+            {
+                var hr = OleSetClipboard(value);
+                if (hr == unchecked((int)0x800401D0))
+                    throw new Win32Exception(170, "OLE clipboard busy in synthetic fixture");
+                Marshal.ThrowExceptionForHR(hr);
+            });
+        }
         void Restore()
         {
             clipboard.MarkPasteSent();
@@ -157,7 +167,7 @@ internal static partial class Program
         // string with an ambiguous allocator-aligned tail.
         var bytes = Enumerable.Range(1, 64).Select(value => (byte)value).ToArray();
         var equivalent = new FixtureDataObject(format, bytes, TYMED.TYMED_HGLOBAL | TYMED.TYMED_ISTREAM);
-        Marshal.ThrowExceptionForHR(OleSetClipboard(equivalent));
+        SetOleClipboard(equivalent);
         try { Begin(); }
         catch (ClipboardPreservationException)
         {
@@ -221,11 +231,11 @@ internal static partial class Program
             new FixtureDataObject(format, bytes, TYMED.TYMED_ISTREAM)
         })
         {
-            Marshal.ThrowExceptionForHR(OleSetClipboard(fixture));
+            SetOleClipboard(fixture);
             var owner = Native.GetClipboardOwner();
             try
             {
-                clipboard.BeginPreservedPaste(selected, process, () => true);
+                Begin();
                 throw new InvalidOperationException("Non-reconstructable OLE transfer accepted.");
             }
             catch (ClipboardPreservationException) { }

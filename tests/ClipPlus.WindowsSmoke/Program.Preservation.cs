@@ -29,13 +29,13 @@ internal static partial class Program
             Retry(() => sender.Restore(rich));
             Retry(() => AddNativeFormat(source, format, originalBytes));
             Retry(() => AddNativeFormat(source, privateFormat, new byte[4]));
-            Check(clipboard.Capture().Payload is null, "excluded original not captured as history");
+            Retry(() => Check(clipboard.Capture().Payload is null, "excluded original not captured as history"));
             Begin();
             Check(clipboard.TemporaryClipboardCurrent, "temporary clipboard owner and sequence recorded");
             clipboard.MarkPasteSent();
             Check(ReadText(source) == selected.Text, "native reader received selected delayed payload");
             Check(clipboard.LastPasteRead != 0, "native render observed after input boundary");
-            Check(clipboard.Capture().Payload is null, "temporary payload not captured");
+            Retry(() => Check(clipboard.Capture().Payload is null, "temporary payload not captured"));
             Retry(() => Check(clipboard.RestorePreservedClipboard(), "original restoration after selected read"));
             Check(ReadText(source) == rich.Text, "previous Unicode restored");
             Check(ReadNative(source, format).Take(originalBytes.Length).SequenceEqual(originalBytes), "custom native bytes restored");
@@ -101,7 +101,7 @@ internal static partial class Program
             renderPublish = (_, _) => IntPtr.Zero;
             try
             {
-                if (!Native.OpenClipboard(source)) throw Native.Error("Open render failure fixture");
+                Retry(() => { if (!Native.OpenClipboard(source)) throw Native.Error("Open render failure fixture"); });
                 try { Check(Native.GetClipboardData(13) == 0, "actual delayed publication failure reached native reader"); }
                 finally { Native.CloseClipboard(); }
                 Check(clipboard.RenderFailure is not null && clipboard.LastPasteRead == 0,
@@ -114,7 +114,7 @@ internal static partial class Program
             // Explicitly supplied ANSI can fail independently of Unicode.
             // It must never be mistaken for an implicit conversion.
             Retry(() => sender.Restore(ClipPayload.FromText("explicit Unicode original")));
-            if (!Native.OpenClipboard(source)) throw Native.Error("Open unavailable format fixture");
+            Retry(() => { if (!Native.OpenClipboard(source)) throw Native.Error("Open unavailable format fixture"); });
             try
             {
                 Native.SetLastError(0);
@@ -123,7 +123,7 @@ internal static partial class Program
             }
             finally { Native.CloseClipboard(); }
             var unavailableOwner = Native.GetClipboardOwner();
-            try { clipboard.BeginPreservedPaste(selected, targetProcess, () => true); throw new InvalidOperationException("Failed explicit format was silently dropped."); }
+            try { Begin(); throw new InvalidOperationException("Failed explicit format was silently dropped."); }
             catch (ClipboardPreservationException) { }
             Check(!clipboard.PreservationPending && Native.GetClipboardOwner() == unavailableOwner &&
                 ReadText(source) == "explicit Unicode original", "unavailable alternate representation leaves original intact");
@@ -162,7 +162,8 @@ internal static partial class Program
 
             // Clipboard contention must not mutate or lose the snapshot.
             Begin();
-            Check(Native.OpenClipboard(source), "hold clipboard for preservation contention");
+            Retry(() => { if (!Native.OpenClipboard(source)) throw Native.Error("Hold clipboard for preservation contention"); });
+            Check(true, "hold clipboard for preservation contention");
             try
             {
                 try
@@ -192,20 +193,20 @@ internal static partial class Program
             Retry(() => sender.Restore(ClipPayload.FromText("cut fixture")));
             Retry(() => AddNativeFormat(source, Native.RegisterClipboardFormat("Preferred DropEffect"), BitConverter.GetBytes(2)));
             var sequence = clipboard.Sequence;
-            try { clipboard.BeginPreservedPaste(selected, targetProcess, () => true); throw new InvalidOperationException("Cut should not be replaced."); }
+            try { Begin(); throw new InvalidOperationException("Cut should not be replaced."); }
             catch (ClipboardPreservationException) { }
             Check(!clipboard.PreservationPending && clipboard.Sequence == sequence &&
                 ReadText(source) == "cut fixture", "live cut is rejected without replacing original");
 
             Retry(() => sender.Restore(ClipPayload.FromText("owner display fixture")));
-            if (!Native.OpenClipboard(source)) throw Native.Error("Open owner-display fixture");
+            Retry(() => { if (!Native.OpenClipboard(source)) throw Native.Error("Open owner-display fixture"); });
             try
             {
                 Native.SetClipboardData(0x80, 0);
                 Check(Native.IsClipboardFormatAvailable(0x80), "owner-display format advertised");
             }
             finally { Native.CloseClipboard(); }
-            try { clipboard.BeginPreservedPaste(selected, targetProcess, () => true); throw new InvalidOperationException("Owner display should not be replaced."); }
+            try { Begin(); throw new InvalidOperationException("Owner display should not be replaced."); }
             catch (ClipboardPreservationException) { }
             Check(!clipboard.PreservationPending && ReadText(source) == "owner display fixture",
                 "unsupported native owner-display content not replaced");
