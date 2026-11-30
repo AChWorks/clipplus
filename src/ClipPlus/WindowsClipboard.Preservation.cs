@@ -326,7 +326,7 @@ internal sealed partial class WindowsClipboard
                     var medium = NativeFormats.Medium(id);
                     // FORMATETC.tymed is a bitmask. Flat HGLOBAL and
                     // IStream alternatives are preservable only when the
-                    // offered bytes agree. Indexed, device-specific, file
+                    // offered bytes and logical lengths agree. Indexed, device-specific, file
                     // or structured/source-dependent media are not flattened.
                     var flat = medium == TYMED.TYMED_HGLOBAL;
                     var allowed = flat ? TYMED.TYMED_HGLOBAL | TYMED.TYMED_ISTREAM : medium;
@@ -415,13 +415,24 @@ internal sealed partial class WindowsClipboard
         item.tymed = TYMED.TYMED_ISTREAM;
         data.GetData(ref item, out var medium);
         object? instance = null;
-        var read = Marshal.AllocCoTaskMem(sizeof(int));
+        var read = Marshal.AllocCoTaskMem(sizeof(long));
         try
         {
             if (medium.tymed != TYMED.TYMED_ISTREAM || medium.unionmember == IntPtr.Zero)
                 throw Unsupported();
             instance = Marshal.GetObjectForIUnknown(medium.unionmember);
             if (instance is not IStream stream) throw Unsupported();
+            // A native HGLOBAL can be exposed as a new IStream of
+            // GlobalSize bytes. A shorter logical stream cannot be
+            // reconstructed from that allocation, even if its tail is zero.
+            stream.Stat(out var stat, 1); // STATFLAG_NONAME
+            if (stat.cbSize != expected.LongLength) throw Unsupported();
+            // GetData may return the transfer end position, while the
+            // static native OLE projection can return a read-ready stream.
+            // A nonzero intermediate position describes a partial transfer.
+            stream.Seek(0, 1, read);
+            var position = Marshal.ReadInt64(read);
+            if (position != 0 && position != expected.LongLength) throw Unsupported();
             stream.Seek(0, 0, IntPtr.Zero);
             var buffer = new byte[Math.Min(8192, expected.Length)];
             var offset = 0;
@@ -437,10 +448,8 @@ internal sealed partial class WindowsClipboard
                     if (buffer[i] != expected[offset + i]) throw Unsupported();
                 offset += count;
             }
-            // HGLOBAL allocations can include zero-initialized alignment
-            // padding. No nonzero data may be lost by a shorter flat stream.
-            for (; offset < expected.Length; offset++)
-                if (expected[offset] != 0) throw Unsupported();
+            // Stat alone is insufficient if the source returns an early EOF.
+            if (offset != expected.Length) throw Unsupported();
         }
         finally
         {
