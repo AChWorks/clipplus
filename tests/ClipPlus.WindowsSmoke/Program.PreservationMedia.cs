@@ -89,12 +89,14 @@ internal static partial class Program
             {
                 if (id != 2) return Native.SetClipboardData(id, value);
                 failedHandle = value;
-                Native.SetLastError(8); // injected allocation failure, not contention
-                return 0;
+                // Throw the exact injected error. SetLastError alone does
+                // not update Marshal.GetLastWin32Error's cached P/Invoke value.
+                throw new Win32Exception(8, "Injected GDI publication failure");
             }));
             throw new InvalidOperationException("GDI publication fault ignored.");
         }
-        catch (Win32Exception ex) when (failedHandle != 0 && ex.NativeErrorCode == 8) { }
+        catch (Win32Exception ex) when (failedHandle != 0 && ex.NativeErrorCode == 8 &&
+            ex.Message == "Injected GDI publication failure") { }
         Check(GdiFlush(), "flush native GDI deletion batch");
         var failedType = GetObjectType(failedHandle);
         Console.WriteLine($"GDI cleanup: injected={failedHandle != 0}, handle type={failedType}, recovery pending={clipboard.PreservationPending}");
