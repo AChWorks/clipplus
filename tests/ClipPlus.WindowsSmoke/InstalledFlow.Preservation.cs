@@ -1,0 +1,212 @@
+using System.IO;
+using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Controls;
+using ClipPlus;
+using ClipPlus.Core;
+using Microsoft.Data.Sqlite;
+
+internal static partial class InstalledFlow
+{
+    private const string PreserveMenu = "Preserve clipboard after paste";
+
+    private static string ClipboardHistoryIdentity(string database)
+    {
+        using var connection = new SqliteConnection(new SqliteConnectionStringBuilder
+            { DataSource = database, Mode = SqliteOpenMode.ReadOnly, Pooling = false }.ToString());
+        connection.Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT id, fingerprint, touched FROM clips ORDER BY id";
+        using var reader = command.ExecuteReader();
+        var entries = new List<string>();
+        while (reader.Read()) entries.Add($"{reader.GetInt64(0)}:{reader.GetString(1)}:{reader.GetInt64(2)}");
+        return string.Join("|", entries);
+    }
+
+    private static AutomationElement? ShellControl(Func<AutomationElement, bool> predicate)
+    {
+        // Only the notification-area roots, not an exhaustive desktop search.
+        var roots = AutomationElement.RootElement.FindAll(TreeScope.Children, System.Windows.Automation.Condition.TrueCondition);
+        foreach (AutomationElement root in roots)
+        {
+            try
+            {
+                var name = root.Current.ClassName;
+                if (name != "Shell_TrayWnd" && name != "Shell_SecondaryTrayWnd" &&
+                    name != "NotifyIconOverflowWindow" && name != "TopLevelWindowForOverflowXamlIsland" &&
+                    name != "Windows.UI.Core.CoreWindow" && name != "TrayNotifyWnd") continue;
+                foreach (AutomationElement item in root.FindAll(TreeScope.Descendants, System.Windows.Automation.Condition.TrueCondition))
+                    if (!item.Current.IsOffscreen && !item.Current.BoundingRectangle.IsEmpty && predicate(item))
+                        return item;
+            }
+            catch (ElementNotAvailableException) { }
+        }
+        return null;
+    }
+
+    private static AutomationElement? TrayMenuItem(int processId, string name)
+    {
+        // WinForms menu windows may be nested in an owned UIA subtree.
+        // Match both item name and the real installed app process.
+        var roots = AutomationElement.RootElement.FindAll(TreeScope.Children,
+            System.Windows.Automation.Condition.TrueCondition);
+        var condition = new AndCondition(new PropertyCondition(AutomationElement.NameProperty, name),
+            new PropertyCondition(AutomationElement.ProcessIdProperty, processId));
+        foreach (AutomationElement root in roots)
+        {
+            try
+            {
+                var item = root.FindFirst(TreeScope.Subtree, condition);
+                if (item is not null && !item.Current.IsOffscreen) return item;
+            }
+            catch (ElementNotAvailableException) { }
+        }
+        return null;
+    }
+
+    private static AutomationElement OpenTrayMenu(nint popup, string itemName)
+    {
+        Native.GetWindowThreadProcessId(popup, out var process);
+        if (process == 0) throw new InvalidOperationException("ClipPlus tray owner unavailable.");
+        AutomationElement? icon = null;
+        bool IsNotificationIcon(AutomationElement item)
+        {
+            var name = item.Current.Name;
+            if (item.Current.ControlType == ControlType.ToolTip ||
+                !(name.Equals("ClipPlus", StringComparison.OrdinalIgnoreCase) ||
+                    name.IndexOf("ClipPlus (", StringComparison.OrdinalIgnoreCase) >= 0)) return false;
+            // A taskbar application button is not its notification icon.
+            // Match either the exact shortcut tooltip or the notification subtree.
+            if (name.IndexOf("ClipPlus (", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            for (var node = item; node is not null; node = TreeWalker.RawViewWalker.GetParent(node))
+            {
+                var identity = node.Current.ClassName + " " + node.Current.AutomationId + " " + node.Current.Name;
+                if (identity.IndexOf("TrayNotify", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    identity.IndexOf("SystemTray", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    identity.IndexOf("Notification Area", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    identity.IndexOf("Overflow", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+                if (node.Current.ClassName == "Shell_TrayWnd") break;
+            }
+            return false;
+        }
+        AutomationElement? FindIcon() => ShellControl(IsNotificationIcon);
+        icon = FindIcon();
+        if (icon is null)
+        {
+            var overflow = ShellControl(item =>
+                item.Current.Name.IndexOf("hidden icons", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                item.Current.Name.Equals("Notification Chevron", StringComparison.OrdinalIgnoreCase) ||
+                item.Current.AutomationId.IndexOf("OverflowButton", StringComparison.OrdinalIgnoreCase) >= 0);
+            if (overflow is not null) PointerClick(overflow);
+            try { Wait(() => (icon = FindIcon()) is not null, "actual ClipPlus notification icon accessible"); }
+            catch (InvalidOperationException)
+            {
+                // Print only shell controls on the isolated synthetic desktop;
+                // this diagnoses runner accessibility without app test hooks.
+                Console.WriteLine("TRAY shell HWND=" + FindWindow("Shell_TrayWnd", null));
+                foreach (AutomationElement root in AutomationElement.RootElement.FindAll(TreeScope.Children, System.Windows.Automation.Condition.TrueCondition))
+                {
+                    try
+                    {
+                        var cls = root.Current.ClassName;
+                        Console.WriteLine($"TRAY root class={cls}, name={root.Current.Name}");
+                        if (cls.IndexOf("Tray", StringComparison.OrdinalIgnoreCase) < 0 &&
+                            cls.IndexOf("Overflow", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                        foreach (AutomationElement item in root.FindAll(TreeScope.Descendants, System.Windows.Automation.Condition.TrueCondition))
+                            Console.WriteLine($"TRAY item class={item.Current.ClassName}, name={item.Current.Name}, id={item.Current.AutomationId}, hidden={item.Current.IsOffscreen}");
+                    }
+                    catch (ElementNotAvailableException) { }
+                }
+                throw;
+            }
+        }
+        var rect = icon!.Current.BoundingRectangle;
+        Console.WriteLine($"TRAY selected class={icon.Current.ClassName}, name={icon.Current.Name}, id={icon.Current.AutomationId}, bounds={rect}");
+        if (!Native.SetCursorPos((int)(rect.Left + rect.Width / 2), (int)(rect.Top + rect.Height / 2)))
+            throw Native.Error("Point to ClipPlus tray icon");
+        Pump(TimeSpan.FromMilliseconds(70));
+        SendMouse(0x0008); // right down
+        Pump(TimeSpan.FromMilliseconds(60));
+        SendMouse(0x0010); // right up
+        AutomationElement? entry = null;
+        try
+        {
+            Wait(() => (entry = TrayMenuItem((int)process, itemName)) is not null,
+                "actual ClipPlus tray menu opened: " + itemName);
+        }
+        catch (InvalidOperationException)
+        {
+            foreach (AutomationElement root in AutomationElement.RootElement.FindAll(TreeScope.Children,
+                System.Windows.Automation.Condition.TrueCondition))
+            {
+                try
+                {
+                    Console.WriteLine($"TRAY after right click root class={root.Current.ClassName}, name={root.Current.Name}, pid={root.Current.ProcessId}");
+                    if (root.Current.ProcessId != process) continue;
+                    foreach (AutomationElement item in root.FindAll(TreeScope.Descendants, System.Windows.Automation.Condition.TrueCondition))
+                        Console.WriteLine($"TRAY app item class={item.Current.ClassName}, name={item.Current.Name}, hidden={item.Current.IsOffscreen}");
+                }
+                catch (ElementNotAvailableException) { }
+            }
+            throw;
+        }
+        return entry!;
+    }
+
+    private static void SetPreservationViaTray(nint popup, string settings, bool enabled)
+    {
+        var before = Preferences.Load(settings).PreserveClipboardAfterPaste;
+        if (before == enabled) throw new InvalidOperationException("Tray fixture must exercise an actual transition.");
+        var entry = OpenTrayMenu(popup, PreserveMenu);
+        if (entry.TryGetCurrentPattern(TogglePattern.Pattern, out var pattern))
+        {
+            var checkedState = ((TogglePattern)pattern).Current.ToggleState == ToggleState.On;
+            if (checkedState != before) throw new InvalidOperationException("Tray check mark disagrees with persisted preference.");
+        }
+        PointerClick(entry);
+        Wait(() => Preferences.Load(settings).PreserveClipboardAfterPaste == enabled,
+            $"actual tray click persisted preservation={enabled}");
+    }
+
+    private static void VerifyPreservationPreference(nint popup, Window target, TextBox editor, string database,
+        string settings, string original, Shortcut shortcut)
+    {
+        var hwnd = new System.Windows.Interop.WindowInteropHelper(target).Handle;
+        var clipboard = new WindowsClipboard(hwnd);
+        SetPreservationViaTray(popup, settings, false);
+        QuickFocus(target, editor);
+        var latest = "Disabled-preservation external copy " + Guid.NewGuid().ToString("N");
+        clipboard.Restore(ClipPayload.FromText(latest));
+        Wait(() => FindMetadata(database, latest) is not null, "distinct external Copy while preservation disabled");
+        editor.Clear();
+        SendShortcut(shortcut);
+        Wait(() => Native.GetForegroundWindow() == popup, "ordinary popup opened while preservation disabled");
+        SetValue(QuickRequire(popup, "Search clipboard"), "Synthetic E2E title");
+        SendKeys(KeyInput(0x0D), KeyInput(0x0D, true));
+        Wait(() => Native.GetForegroundWindow() == hwnd && editor.Text == original,
+            "actual disabled-mode history paste");
+        WaitForNativeClipboard(hwnd, original);
+        SendKeys(KeyInput(Native.VkControl), KeyInput(Native.VkV), KeyInput(Native.VkV, true), KeyInput(Native.VkControl, true));
+        Wait(() => editor.Text == original + original, "disabled preservation retains permanent clipboard replacement");
+
+        SetPreservationViaTray(popup, settings, true);
+        QuickFocus(target, editor);
+        clipboard.Restore(ClipPayload.FromText(latest));
+        WaitForNativeClipboard(hwnd, latest);
+        editor.Clear();
+        PointerClick(OpenTrayMenu(popup, "Open clipboard"));
+        Wait(() => Native.GetForegroundWindow() == popup, "tray opens ordinary popup with no validated target");
+        SetValue(QuickRequire(popup, "Search clipboard"), "Synthetic E2E title");
+        SendKeys(KeyInput(0x0D), KeyInput(0x0D, true));
+        WaitForNativeClipboard(hwnd, original);
+        Pump(TimeSpan.FromMilliseconds(900)); // beyond automatic restoration fallback
+        if (editor.Text.Length != 0) throw new InvalidOperationException("Copy-only fallback unexpectedly sent input.");
+        WaitForNativeClipboard(hwnd, original);
+        QuickFocus(target, editor);
+        SendKeys(KeyInput(Native.VkControl), KeyInput(Native.VkV), KeyInput(Native.VkV, true), KeyInput(Native.VkControl, true));
+        Wait(() => editor.Text == original, "enabled copy-only fallback permanently copies selected clip");
+        // Leave unchecked for the actual setup restart/rollback and update
+        // boundary. The restart test exercises both transitions again.
+        SetPreservationViaTray(popup, settings, false);
+    }
+}
