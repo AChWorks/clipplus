@@ -271,7 +271,7 @@ internal sealed partial class WindowsClipboard
                     // Indexed data, device-specific data and non-native OLE
                     // media cannot be faithfully restored by SetClipboardData.
                     var medium = NativeFormats.Medium(id);
-                    if (item.ptd != 0 || item.lindex != -1 ||
+                    if (item.ptd != IntPtr.Zero || item.lindex != -1 ||
                         item.dwAspect != DVASPECT.DVASPECT_CONTENT || item.tymed != medium ||
                         !NativeFormats.Supported(id) || id == _fileContents)
                         throw Unsupported();
@@ -279,7 +279,7 @@ internal sealed partial class WindowsClipboard
                 }
                 finally
                 {
-                    if (item.ptd != 0) Marshal.FreeCoTaskMem(item.ptd);
+                    if (item.ptd != IntPtr.Zero) Marshal.FreeCoTaskMem(item.ptd);
                 }
             }
             if (hr != 1) Marshal.ThrowExceptionForHR(hr);
