@@ -153,10 +153,40 @@ internal static partial class Program
         });
 
         var format = Native.RegisterClipboardFormat("ClipPlus flat OLE synthetic fixture");
-        var bytes = Encoding.UTF8.GetBytes("flat equivalent media fixture\0");
+        // Use a complete deterministic binary representation, not a
+        // string with an ambiguous allocator-aligned tail.
+        var bytes = Enumerable.Range(1, 64).Select(value => (byte)value).ToArray();
         var equivalent = new FixtureDataObject(format, bytes, TYMED.TYMED_HGLOBAL | TYMED.TYMED_ISTREAM);
         Marshal.ThrowExceptionForHR(OleSetClipboard(equivalent));
-        Begin();
+        try { Begin(); }
+        catch (ClipboardPreservationException)
+        {
+            // The refusal leaves the live original untouched; examine only
+            // synthetic bytes through both projections to discriminate size,
+            // padding, or content differences on this Windows runtime.
+            Marshal.ThrowExceptionForHR(Native.OleGetClipboard(out var live));
+            try
+            {
+                var query = FixtureDataObject.Format(format, TYMED.TYMED_HGLOBAL);
+                live.GetData(ref query, out var medium);
+                try
+                {
+                    var size = (int)Native.GlobalSize(medium.unionmember);
+                    var offered = new byte[size];
+                    var pointer = Native.GlobalLock(medium.unionmember);
+                    if (pointer == 0) throw Native.Error("Inspect synthetic OLE global");
+                    try { Marshal.Copy(pointer, offered, 0, size); }
+                    finally { Native.GlobalUnlock(medium.unionmember); }
+                    var native = ReadNative(source, format);
+                    var firstDifference = Enumerable.Range(0, Math.Min(offered.Length, native.Length))
+                        .FirstOrDefault(i => offered[i] != native[i]);
+                    Console.WriteLine($"OLE projection: logical={bytes.Length}, HGLOBAL={offered.Length}, native={native.Length}, offered matches={offered.Take(bytes.Length).SequenceEqual(bytes)}, native matches={native.Take(bytes.Length).SequenceEqual(bytes)}, identical={offered.SequenceEqual(native)}, first difference={firstDifference}, extra nonzero native={native.Skip(bytes.Length).Count(b => b != 0)}, extra nonzero offered={offered.Skip(bytes.Length).Count(b => b != 0)}");
+                }
+                finally { Native.ReleaseStgMedium(ref medium); }
+            }
+            finally { if (Marshal.IsComObject(live)) Marshal.ReleaseComObject(live); }
+            throw;
+        }
         Restore();
         Check(ReadNative(source, format).Take(bytes.Length).SequenceEqual(bytes),
             "equivalent flat OLE multi-medium native bytes restored");
@@ -172,6 +202,8 @@ internal static partial class Program
                 {
                     var stream = (IStream)obj;
                     stream.Seek(0, 0, IntPtr.Zero);
+                    stream.Stat(out var stat, 1);
+                    Check(stat.cbSize == bytes.Length, "restored flat OLE IStream length agrees");
                     var buffer = new byte[bytes.Length];
                     stream.Read(buffer, buffer.Length, IntPtr.Zero);
                     Check(buffer.SequenceEqual(bytes), "restored flat OLE IStream bytes agree");
