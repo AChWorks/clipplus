@@ -19,6 +19,8 @@ internal static partial class Program
     [DllImport("ole32.dll")]
     private static extern int OleSetClipboard([MarshalAs(UnmanagedType.Interface)] OleDataObject? data);
     [DllImport("ole32.dll")]
+    private static extern int OleFlushClipboard();
+    [DllImport("ole32.dll")]
     private static extern int CreateStreamOnHGlobal(nint memory, [MarshalAs(UnmanagedType.Bool)] bool deleteOnRelease,
         out IStream stream);
     [DllImport("gdi32.dll")]
@@ -168,38 +170,46 @@ internal static partial class Program
         var bytes = Enumerable.Range(1, 64).Select(value => (byte)value).ToArray();
         var equivalent = new FixtureDataObject(format, bytes, TYMED.TYMED_HGLOBAL | TYMED.TYMED_ISTREAM);
         SetOleClipboard(equivalent);
-        try { Begin(); }
-        catch (ClipboardPreservationException)
+        // Flush through the actual OLE platform, not through ClipPlus. The
+        // resulting static data object must retain the advertised flat
+        // alternatives and expose a real, materialized native representation.
+        Retry(() =>
         {
-            // The refusal leaves the live original untouched; examine only
-            // synthetic bytes through both projections to discriminate size,
-            // padding, or content differences on this Windows runtime.
-            Marshal.ThrowExceptionForHR(Native.OleGetClipboard(out var live));
+            var hr = OleFlushClipboard();
+            if (hr == unchecked((int)0x800401D0))
+                throw new Win32Exception(170, "OLE clipboard busy during fixture flush");
+            Marshal.ThrowExceptionForHR(hr);
+        });
+        var originalNative = ReadNative(source, format);
+        Check(originalNative.Take(bytes.Length).SequenceEqual(bytes) &&
+            originalNative.Skip(bytes.Length).All(value => value == 0),
+            "OLE fixture independently materializes complete native data");
+        Marshal.ThrowExceptionForHR(Native.OleGetClipboard(out var originalOle));
+        try
+        {
+            var enumeration = originalOle.EnumFormatEtc(DATADIR.DATADIR_GET);
             try
             {
-                var query = FixtureDataObject.Format(format, TYMED.TYMED_HGLOBAL);
-                live.GetData(ref query, out var medium);
-                try
+                var entry = new FORMATETC[1];
+                var fetched = new int[1];
+                TYMED advertised = 0;
+                while (enumeration.Next(1, entry, fetched) == 0)
                 {
-                    var size = (int)Native.GlobalSize(medium.unionmember);
-                    var offered = new byte[size];
-                    var pointer = Native.GlobalLock(medium.unionmember);
-                    if (pointer == 0) throw Native.Error("Inspect synthetic OLE global");
-                    try { Marshal.Copy(pointer, offered, 0, size); }
-                    finally { Native.GlobalUnlock(medium.unionmember); }
-                    var native = ReadNative(source, format);
-                    var firstDifference = Enumerable.Range(0, Math.Min(offered.Length, native.Length))
-                        .FirstOrDefault(i => offered[i] != native[i]);
-                    Console.WriteLine($"OLE projection: logical={bytes.Length}, HGLOBAL={offered.Length}, native={native.Length}, offered matches={offered.Take(bytes.Length).SequenceEqual(bytes)}, native matches={native.Take(bytes.Length).SequenceEqual(bytes)}, identical={offered.SequenceEqual(native)}, first difference={firstDifference}, extra nonzero native={native.Skip(bytes.Length).Count(b => b != 0)}, extra nonzero offered={offered.Skip(bytes.Length).Count(b => b != 0)}");
+                    if ((ushort)entry[0].cfFormat == format) advertised |= entry[0].tymed;
+                    if (entry[0].ptd != IntPtr.Zero) Marshal.FreeCoTaskMem(entry[0].ptd);
                 }
-                finally { Native.ReleaseStgMedium(ref medium); }
+                Console.WriteLine($"OLE static fixture: advertised={advertised}, native bytes={originalNative.Length}");
+                Check((advertised & (TYMED.TYMED_HGLOBAL | TYMED.TYMED_ISTREAM)) ==
+                    (TYMED.TYMED_HGLOBAL | TYMED.TYMED_ISTREAM),
+                    "static OLE fixture actually advertises equivalent multi-medium data");
             }
-            finally { if (Marshal.IsComObject(live)) Marshal.ReleaseComObject(live); }
-            throw;
+            finally { if (Marshal.IsComObject(enumeration)) Marshal.ReleaseComObject(enumeration); }
         }
+        finally { if (Marshal.IsComObject(originalOle)) Marshal.ReleaseComObject(originalOle); }
+        Begin();
         Restore();
-        Check(ReadNative(source, format).Take(bytes.Length).SequenceEqual(bytes),
-            "equivalent flat OLE multi-medium native bytes restored");
+        Check(ReadNative(source, format).SequenceEqual(originalNative),
+            "equivalent flat OLE multi-medium native bytes restored exactly");
         Marshal.ThrowExceptionForHR(Native.OleGetClipboard(out var restoredOle));
         try
         {
@@ -300,7 +310,39 @@ internal static partial class Program
             new FormatEnumerator(new[] { Format(id, media, index) }) : new FormatEnumerator(Array.Empty<FORMATETC>());
         public int GetCanonicalFormatEtc(ref FORMATETC input, out FORMATETC output)
         { output = input; output.ptd = IntPtr.Zero; return 0x00040130; }
-        public void GetDataHere(ref FORMATETC format, ref STGMEDIUM medium) => throw NotImplemented();
+        public void GetDataHere(ref FORMATETC format, ref STGMEDIUM medium)
+        {
+            Marshal.ThrowExceptionForHR(QueryGetData(ref format));
+            if ((format.tymed & medium.tymed & media) == 0 || medium.unionmember == IntPtr.Zero)
+                throw new COMException("Fixture medium mismatch", unchecked((int)0x80040069));
+            if (medium.tymed == TYMED.TYMED_HGLOBAL)
+            {
+                if (Native.GlobalSize(medium.unionmember) < (nuint)bytes.Length)
+                    throw new COMException("Fixture global storage too small", unchecked((int)0x80030070));
+                var pointer = Native.GlobalLock(medium.unionmember);
+                if (pointer == 0) throw Native.Error("Lock provided fixture global");
+                try { Marshal.Copy(bytes, 0, pointer, bytes.Length); }
+                finally { Native.GlobalUnlock(medium.unionmember); }
+                return;
+            }
+            if (medium.tymed == TYMED.TYMED_ISTREAM)
+            {
+                var obj = Marshal.GetObjectForIUnknown(medium.unionmember);
+                try
+                {
+                    var stream = (IStream)obj;
+                    var content = (byte[])bytes.Clone();
+                    if (differingStream) content[0] ^= 0xFF;
+                    stream.Seek(0, 0, IntPtr.Zero);
+                    stream.Write(content, content.Length, IntPtr.Zero);
+                    stream.SetSize(content.Length);
+                    stream.Seek(0, 0, IntPtr.Zero);
+                }
+                finally { if (Marshal.IsComObject(obj)) Marshal.ReleaseComObject(obj); }
+                return;
+            }
+            throw NotImplemented();
+        }
         public void SetData(ref FORMATETC format, ref STGMEDIUM medium, bool release) => throw NotImplemented();
         public int DAdvise(ref FORMATETC format, ADVF flags, IAdviseSink sink, out int connection)
         { connection = 0; return unchecked((int)0x80040003); }
