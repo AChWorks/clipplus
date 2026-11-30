@@ -33,7 +33,8 @@ internal static partial class InstalledFlow
             {
                 var name = root.Current.ClassName;
                 if (name != "Shell_TrayWnd" && name != "Shell_SecondaryTrayWnd" &&
-                    name != "NotifyIconOverflowWindow" && name != "TopLevelWindowForOverflowXamlIsland") continue;
+                    name != "NotifyIconOverflowWindow" && name != "TopLevelWindowForOverflowXamlIsland" &&
+                    name != "Windows.UI.Core.CoreWindow" && name != "TrayNotifyWnd") continue;
                 foreach (AutomationElement item in root.FindAll(TreeScope.Descendants, System.Windows.Automation.Condition.TrueCondition))
                     if (!item.Current.IsOffscreen && !item.Current.BoundingRectangle.IsEmpty && predicate(item))
                         return item;
@@ -66,8 +67,8 @@ internal static partial class InstalledFlow
         if (process == 0) throw new InvalidOperationException("ClipPlus tray owner unavailable.");
         AutomationElement? icon = null;
         AutomationElement? FindIcon() => ShellControl(item =>
-            item.Current.Name.StartsWith("ClipPlus (", StringComparison.Ordinal) ||
-            item.Current.Name == "ClipPlus");
+            item.Current.Name.IndexOf("ClipPlus", StringComparison.OrdinalIgnoreCase) >= 0 &&
+            item.Current.ControlType != ControlType.ToolTip);
         icon = FindIcon();
         if (icon is null)
         {
@@ -76,7 +77,27 @@ internal static partial class InstalledFlow
                 item.Current.Name.Equals("Notification Chevron", StringComparison.OrdinalIgnoreCase) ||
                 item.Current.AutomationId == "SystemTrayIconOverflowButton");
             if (overflow is not null) PointerClick(overflow);
-            Wait(() => (icon = FindIcon()) is not null, "actual ClipPlus notification icon accessible");
+            try { Wait(() => (icon = FindIcon()) is not null, "actual ClipPlus notification icon accessible"); }
+            catch (InvalidOperationException)
+            {
+                // Print only shell controls on the isolated synthetic desktop;
+                // this diagnoses runner accessibility without app test hooks.
+                Console.WriteLine("TRAY shell HWND=" + FindWindow("Shell_TrayWnd", null));
+                foreach (AutomationElement root in AutomationElement.RootElement.FindAll(TreeScope.Children, System.Windows.Automation.Condition.TrueCondition))
+                {
+                    try
+                    {
+                        var cls = root.Current.ClassName;
+                        Console.WriteLine($"TRAY root class={cls}, name={root.Current.Name}");
+                        if (cls.IndexOf("Tray", StringComparison.OrdinalIgnoreCase) < 0 &&
+                            cls.IndexOf("Overflow", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                        foreach (AutomationElement item in root.FindAll(TreeScope.Descendants, System.Windows.Automation.Condition.TrueCondition))
+                            Console.WriteLine($"TRAY item class={item.Current.ClassName}, name={item.Current.Name}, id={item.Current.AutomationId}, hidden={item.Current.IsOffscreen}");
+                    }
+                    catch (ElementNotAvailableException) { }
+                }
+                throw;
+            }
         }
         var rect = icon!.Current.BoundingRectangle;
         if (!Native.SetCursorPos((int)(rect.Left + rect.Width / 2), (int)(rect.Top + rect.Height / 2)))

@@ -65,8 +65,12 @@ internal sealed partial class WindowsClipboard
             {
                 if (before != Sequence || owner != Native.GetClipboardOwner())
                     return false;
+                var originalInventory = EnumerateLocked();
                 SnapshotLocked(original, oleFormats);
-                if (!canPublish()) return false;
+                // A delayed source may change its advertised data during a read.
+                // Never replace a snapshot assembled across such generations.
+                if (before != Sequence || !originalInventory.SequenceEqual(EnumerateLocked()) ||
+                    !canPublish()) return false;
                 if (!Native.EmptyClipboard()) throw Native.Error("EmptyClipboard (temporary paste)");
                 var operation = new Preservation(original, temporary, targetProcess, Sequence);
                 _preservation = operation;
@@ -231,7 +235,7 @@ internal sealed partial class WindowsClipboard
         if (formats.Contains(1) || formats.Contains(7) || formats.Contains(13))
             formats.UnionWith(new uint[] { 1, 7, 13, 16 }); // text and locale
         if (formats.Contains(8) || formats.Contains(17))
-            formats.UnionWith(new uint[] { 2, 8, 9, 17 }); // bitmap, DIB, palette, DIBV5
+            formats.UnionWith(new uint[] { 2, 8, 17 }); // delayed DIB/DIBV5 and bitmap aliases
         else if (formats.Contains(2))
             formats.UnionWith(new uint[] { 8, 17 });
         if (formats.Contains(3) || formats.Contains(14))
