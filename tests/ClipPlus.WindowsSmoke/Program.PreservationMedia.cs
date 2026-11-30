@@ -28,6 +28,9 @@ internal static partial class Program
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool GdiFlush();
 
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern uint GetGuiResources(nint process, uint flags);
+
     private static void VerifyPreservationMedia(nint source, WindowsClipboard clipboard, ClipPayload selected, uint process)
     {
         void Begin()
@@ -65,6 +68,29 @@ internal static partial class Program
         // Use a real GDI handle rather than a managed image surrogate.
         using var bitmap = new Bitmap(4, 4);
         bitmap.SetPixel(1, 2, System.Drawing.Color.OrangeRed);
+        using var currentProcess = System.Diagnostics.Process.GetCurrentProcess();
+        uint GdiCount()
+        {
+            Check(GdiFlush(), "flush native GDI operations");
+            var count = GetGuiResources(currentProcess.Handle, 0);
+            if (count == 0) throw Native.Error("Read current process GDI resource count");
+            return count;
+        }
+
+        // Establish the actual behavior of this OS for an OLE-cloned bitmap.
+        // GDI can cache handles even after a successful DeleteObject. A stale
+        // GetObjectType result alone cannot establish leaked application ownership.
+        nint controlBitmap = bitmap.GetHbitmap();
+        try
+        {
+            var controlClone = Native.OleDuplicateData(controlBitmap, 2, 2);
+            Check(controlClone != 0 && controlClone != controlBitmap, "independent native bitmap clone");
+            Check(Native.DeleteObject(controlClone), "direct DeleteObject accepts independent OLE bitmap clone");
+            Check(GdiFlush(), "flush direct bitmap deletion");
+            Console.WriteLine($"GDI control: deleted clone handle type={GetObjectType(controlClone)}");
+        }
+        finally { Native.DeleteObject(controlBitmap); }
+
         nint handle = bitmap.GetHbitmap();
         try
         {
@@ -82,26 +108,35 @@ internal static partial class Program
         }
         finally { if (handle != 0) Native.DeleteObject(handle); }
         Begin();
-        nint failedHandle = 0;
-        try
+        void FailBitmapPublication()
         {
-            Retry(() => clipboard.RestorePreservedClipboard((id, value) =>
+            nint failedHandle = 0;
+            try
             {
-                if (id != 2) return Native.SetClipboardData(id, value);
-                failedHandle = value;
-                // Throw the exact injected error. SetLastError alone does
-                // not update Marshal.GetLastWin32Error's cached P/Invoke value.
-                throw new Win32Exception(8, "Injected GDI publication failure");
-            }));
-            throw new InvalidOperationException("GDI publication fault ignored.");
+                Retry(() => clipboard.RestorePreservedClipboard((id, value) =>
+                {
+                    if (id != 2) return Native.SetClipboardData(id, value);
+                    failedHandle = value;
+                    throw new Win32Exception(8, "Injected GDI publication failure");
+                }));
+                throw new InvalidOperationException("GDI publication fault ignored.");
+            }
+            catch (Win32Exception ex) when (failedHandle != 0 && ex.NativeErrorCode == 8 &&
+                ex.Message == "Injected GDI publication failure") { }
+            if (!clipboard.PreservationPending || failedHandle == 0)
+                throw new InvalidOperationException("Failed bitmap publication lost the original snapshot or did not inject.");
         }
-        catch (Win32Exception ex) when (failedHandle != 0 && ex.NativeErrorCode == 8 &&
-            ex.Message == "Injected GDI publication failure") { }
-        Check(GdiFlush(), "flush native GDI deletion batch");
-        var failedType = GetObjectType(failedHandle);
-        Console.WriteLine($"GDI cleanup: injected={failedHandle != 0}, handle type={failedType}, recovery pending={clipboard.PreservationPending}");
-        Check(failedHandle != 0 && failedType == 0 && clipboard.PreservationPending,
-            "untransferred GDI clone freed after failure; original snapshot retained");
+
+        // Warm platform caches once, then require no growth in the actual
+        // process GDI resource count across repeated identical fault paths.
+        // A leaked clone per failure would grow this count.
+        for (var i = 0; i < 4; i++) FailBitmapPublication();
+        var baselineGdi = GdiCount();
+        for (var i = 0; i < 32; i++) FailBitmapPublication();
+        var afterGdi = GdiCount();
+        Console.WriteLine($"GDI cleanup: warmed baseline={baselineGdi}, after 32 injected failures={afterGdi}");
+        Check(afterGdi <= baselineGdi && clipboard.PreservationPending,
+            "repeated failed GDI publications do not leak process GDI resources; original snapshot retained");
         Retry(() => Check(clipboard.RestorePreservedClipboard(), "retry GDI restoration"));
         Retry(() =>
         {
