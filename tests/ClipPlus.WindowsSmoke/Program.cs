@@ -25,8 +25,8 @@ internal static partial class Program
         }
         if (!Environment.UserInteractive || Process.GetCurrentProcess().SessionId == 0)
         {
-            Console.WriteLine("SKIPPED: runner has no interactive Windows session.");
-            return 0;
+            Console.Error.WriteLine("Interactive Windows session required for this smoke test.");
+            return 2;
         }
 
         if (args.Contains("--empty-fixture-clipboard")) return EmptyFixtureClipboard();
@@ -38,6 +38,23 @@ internal static partial class Program
 
         if (args.Contains("--seed-profile") || args.Contains("--snapshot-profile")) return ProfileFixture(args);
         if (args.Contains("--popup-benchmark")) return PopupBenchmark();
+        var suite = "all";
+        var suiteIndex = Array.IndexOf(args, "--native-suite");
+        if (suiteIndex >= 0)
+        {
+            if (suiteIndex + 1 == args.Length ||
+                !new[] { "all", "clipboard", "ui", "notices" }.Contains(args[suiteIndex + 1]))
+            {
+                Console.Error.WriteLine("Expected --native-suite all|clipboard|ui|notices.");
+                return 2;
+            }
+            suite = args[suiteIndex + 1];
+        }
+        if (suite == "notices")
+        {
+            VerifyNotices();
+            return 0;
+        }
 
         var application = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
         using var first = new HwndSource(new HwndSourceParameters("ClipPlus smoke sender") { WindowStyle = 0 });
@@ -57,69 +74,9 @@ internal static partial class Program
         if (!Native.AddClipboardFormatListener(second.Handle)) throw Native.Error("Smoke clipboard listener");
         try
         {
-            var text = "ClipPlus synthetic Unicode: سلام 🧪";
-            var fragment = "<html><body><!--StartFragment--><b>ClipPlus</b><!--EndFragment--></body></html>";
-            var headerTemplate = "Version:1.0\r\nStartHTML:{0:D10}\r\nEndHTML:{1:D10}\r\nStartFragment:{2:D10}\r\nEndFragment:{3:D10}\r\n";
-            var headerSize = Encoding.UTF8.GetByteCount(string.Format(headerTemplate, 0, 0, 0, 0));
-            var startFragment = headerSize + fragment.IndexOf("<b>", StringComparison.Ordinal);
-            var endFragment = headerSize + fragment.IndexOf("<!--EndFragment-->", StringComparison.Ordinal);
-            var html = Encoding.UTF8.GetBytes(string.Format(headerTemplate, headerSize,
-                headerSize + Encoding.UTF8.GetByteCount(fragment), startFragment, endFragment) + fragment + "\0");
-            byte[] png = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGOwbz3wHwAFDwKEY5hFdAAAAABJRU5ErkJggg==");
-            var payload = new ClipPayload(new Dictionary<ClipFormat, byte[]>
-            {
-                [ClipFormat.UnicodeText] = Encoding.Unicode.GetBytes(text + "\0"),
-                [ClipFormat.Html] = html,
-                [ClipFormat.Png] = png,
-                [ClipFormat.NoCloudUpload] = new byte[4]
-            });
-            Retry(() => sender.Restore(payload));
-            PumpUntil(() => notifications > 0);
-            Check(notifications > 0, "WM_CLIPBOARDUPDATE was delivered");
-            ClipPayload? captured = null;
-            Retry(() => captured = receiver.Capture().Payload);
-            Check(captured is not null && captured.Text == text, "Unicode clipboard round trip");
-            Check(captured!.Formats[ClipFormat.Html].SequenceEqual(html), "HTML bytes preserved");
-            Check(captured.Formats[ClipFormat.Png].AsSpan(0, png.Length).SequenceEqual(png), "PNG bytes preserved");
-            Check(captured.Formats[ClipFormat.NoCloudUpload].SequenceEqual(new byte[4]), "cloud exclusion preserved");
-            Check(ImagePreview.Decode(captured) is not null, "image preview decoded");
-
-            var cloudFormat = Native.RegisterClipboardFormat("CanUploadToCloudClipboard");
-            foreach (var failAt in new[] { 1, 3 })
-            {
-                var published = new List<uint>();
-                try
-                {
-                    Retry(() => sender.Restore(payload, (format, memory) =>
-                    {
-                        published.Add(format);
-                        return published.Count == failAt ? IntPtr.Zero : Native.SetClipboardData(format, memory);
-                    }));
-                    throw new InvalidOperationException("Injected clipboard publication failure was ignored.");
-                }
-                catch (ClipboardRestoreException) { }
-                Check(published.Count == failAt && published[0] == cloudFormat,
-                    $"privacy marker precedes all content (failure at write {failAt})");
-                Check(!Native.IsClipboardFormatAvailable(13) &&
-                      !Native.IsClipboardFormatAvailable(Native.RegisterClipboardFormat("HTML Format")) &&
-                      !Native.IsClipboardFormatAvailable(Native.RegisterClipboardFormat("PNG")),
-                    $"failed restoration cleared partial content (write {failAt})");
-            }
-
-
-            Retry(() => receiver.Restore(payload));
-            Retry(() => captured = receiver.Capture().Payload);
-            Check(captured is null, "self-written clipboard is not recaptured");
-
-            foreach (var marker in new[] { "ExcludeClipboardContentFromMonitorProcessing", "CanIncludeInClipboardHistory", "Clipboard Viewer Ignore" })
-            {
-                Retry(() => sender.Restore(ClipPayload.FromText("synthetic private clipboard")));
-                Retry(() => AddMarker(first.Handle, marker));
-                Retry(() => captured = receiver.Capture().Payload);
-                Check(captured is null, $"privacy marker ignored: {marker}");
-            }
-
-            VerifyClipboardPreservation(first.Handle, second, sender, receiver, payload);
+            if (suite is "all" or "clipboard")
+                VerifyNativeClipboard(first, second, sender, receiver, () => notifications);
+            if (suite == "clipboard") return 0;
 
             Check(Marshal.SizeOf<Native.Input>() == (IntPtr.Size == 8 ? 40 : 28), "SendInput native structure size");
             using (var shortcuts = new ShortcutManager(second.Handle))
@@ -284,15 +241,7 @@ internal static partial class Program
                 $"keyboard navigation scrolls overflowing history with stationary pointer (index={list.SelectedIndex}, offset={viewer.VerticalOffset})");
 
 
-            var notices = ThirdPartyNotices.Read();
-            Check(notices.Contains("Microsoft.Data.Sqlite.Core 10.0.15") &&
-                  notices.Contains("SQLitePCLRaw.core 2.1.13") &&
-                  notices.Contains("Costura.Fody 6.2.0") &&
-                  notices.Contains("Apache License") && notices.Contains("Simon Cropp") &&
-                  notices.Contains("Microsoft Open Technologies, Inc.") && notices.Contains("Inno Setup License") &&
-                  notices.Contains("Mozilla Public License Version 2.0") &&
-                  notices.Contains("https://github.com/AChWorks/clipplus/releases"),
-                "readable embedded project license, source location and third-party notices");
+            if (suite == "all") VerifyNotices();
             var small = new Native.Rect { Left = -1280, Top = 0, Right = 0, Bottom = 720 };
             var anchor = new Native.Point { X = -20, Y = 700 };
             var fit = PopupWindow.FitBounds(small, 1.5, anchor, 650, false);
@@ -348,6 +297,95 @@ internal static partial class Program
             }
             application.Shutdown();
         }
+    }
+
+    private static void VerifyNativeClipboard(HwndSource first, HwndSource second,
+        WindowsClipboard sender, WindowsClipboard receiver, Func<int> notifications)
+    {
+        var text = "ClipPlus synthetic Unicode: سلام 🧪";
+        var fragment = "<html><body><!--StartFragment--><b>ClipPlus</b><!--EndFragment--></body></html>";
+        var headerTemplate = "Version:1.0\r\nStartHTML:{0:D10}\r\nEndHTML:{1:D10}\r\nStartFragment:{2:D10}\r\nEndFragment:{3:D10}\r\n";
+        var headerSize = Encoding.UTF8.GetByteCount(string.Format(headerTemplate, 0, 0, 0, 0));
+        var startFragment = headerSize + fragment.IndexOf("<b>", StringComparison.Ordinal);
+        var endFragment = headerSize + fragment.IndexOf("<!--EndFragment-->", StringComparison.Ordinal);
+        var html = Encoding.UTF8.GetBytes(string.Format(headerTemplate, headerSize,
+            headerSize + Encoding.UTF8.GetByteCount(fragment), startFragment, endFragment) + fragment + "\0");
+        byte[] png = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGOwbz3wHwAFDwKEY5hFdAAAAABJRU5ErkJggg==");
+        var payload = new ClipPayload(new Dictionary<ClipFormat, byte[]>
+        {
+            [ClipFormat.UnicodeText] = Encoding.Unicode.GetBytes(text + "\0"),
+            [ClipFormat.Html] = html,
+            [ClipFormat.Png] = png,
+            [ClipFormat.NoCloudUpload] = new byte[4]
+        });
+        Retry(() => sender.Restore(payload));
+        PumpUntil(() => notifications() > 0);
+        Check(notifications() > 0, "WM_CLIPBOARDUPDATE was delivered");
+        ClipPayload? captured = null;
+        Retry(() => captured = receiver.Capture().Payload);
+        Check(captured is not null && captured.Text == text, "Unicode clipboard round trip");
+        Check(captured!.Formats[ClipFormat.Html].SequenceEqual(html), "HTML bytes preserved");
+        Check(captured.Formats[ClipFormat.Png].AsSpan(0, png.Length).SequenceEqual(png), "PNG bytes preserved");
+        Check(captured.Formats[ClipFormat.NoCloudUpload].SequenceEqual(new byte[4]), "cloud exclusion preserved");
+        Check(ImagePreview.Decode(captured) is not null, "image preview decoded");
+
+        var cloudFormat = Native.RegisterClipboardFormat("CanUploadToCloudClipboard");
+        foreach (var failAt in new[] { 1, 3 })
+        {
+            var published = new List<uint>();
+            try
+            {
+                Retry(() => sender.Restore(payload, (format, memory) =>
+                {
+                    published.Add(format);
+                    return published.Count == failAt ? IntPtr.Zero : Native.SetClipboardData(format, memory);
+                }));
+                throw new InvalidOperationException("Injected clipboard publication failure was ignored.");
+            }
+            catch (ClipboardRestoreException) { }
+            Check(published.Count == failAt && published[0] == cloudFormat,
+                $"privacy marker precedes all content (failure at write {failAt})");
+            Check(!Native.IsClipboardFormatAvailable(13) &&
+                  !Native.IsClipboardFormatAvailable(Native.RegisterClipboardFormat("HTML Format")) &&
+                  !Native.IsClipboardFormatAvailable(Native.RegisterClipboardFormat("PNG")),
+                $"failed restoration cleared partial content (write {failAt})");
+        }
+
+
+        Retry(() => receiver.Restore(payload));
+        Retry(() => captured = receiver.Capture().Payload);
+        Check(captured is null, "self-written clipboard is not recaptured");
+
+        foreach (var marker in new[] { "ExcludeClipboardContentFromMonitorProcessing", "CanIncludeInClipboardHistory", "Clipboard Viewer Ignore" })
+        {
+            Retry(() => sender.Restore(ClipPayload.FromText("synthetic private clipboard")));
+            Retry(() => AddMarker(first.Handle, marker));
+            Retry(() => captured = receiver.Capture().Payload);
+            Check(captured is null, $"privacy marker ignored: {marker}");
+        }
+
+        VerifyClipboardPreservation(first.Handle, second, sender, receiver, payload);
+    }
+
+    private static void VerifyNotices()
+    {
+        var notices = ThirdPartyNotices.Read();
+        var assembly = typeof(ThirdPartyNotices).Assembly;
+        var resources = assembly.GetManifestResourceNames()
+            .Where(name => name.StartsWith("ClipPlus.Notices.", StringComparison.Ordinal)).ToArray();
+        Check(resources.Contains("ClipPlus.Notices.index.txt"), "embedded dependency notice index");
+        foreach (var name in resources.Concat(new[] { "ClipPlus.License.MPL-2.0.txt" }))
+        {
+            using var stream = assembly.GetManifestResourceStream(name)
+                ?? throw new InvalidOperationException("Missing embedded notice: " + name);
+            using var reader = new System.IO.StreamReader(stream);
+            var expected = reader.ReadToEnd();
+            Check(!string.IsNullOrWhiteSpace(expected) && notices.Contains(expected),
+                "complete readable embedded notice: " + name);
+        }
+        Check(notices.Contains("ClipPlus first-party license (MPL-2.0)") &&
+              notices.Contains("https://github.com/AChWorks/clipplus/releases"),
+            "readable project license and corresponding source location");
     }
 
     // Change only the disposable hosted CI account's appearance preference,

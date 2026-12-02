@@ -1,9 +1,9 @@
 #Requires -Version 7.0
 [CmdletBinding()]
 param([Parameter(Mandatory)][string]$Setup,[Parameter(Mandatory)][string]$Portable,
-      [Parameter(Mandatory)][string]$FaultSetup,
+      [string]$FaultSetup,
       [Parameter(Mandatory)][string]$FixtureDirectory,
-      [ValidateSet('all','candidate','fresh-faults','releases')][string]$Suite = 'all')
+      [ValidateSet('all','candidate','runtime','fresh-faults','releases')][string]$Suite = 'all')
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
@@ -18,7 +18,11 @@ if (-not [Environment]::UserInteractive -or [Diagnostics.Process]::GetCurrentPro
 $context = Get-ClipPlusContext
 $setupFile = (Get-Item -LiteralPath $Setup).FullName
 $portableFile = (Get-Item -LiteralPath $Portable).FullName
-$faultFile = (Get-Item -LiteralPath $FaultSetup).FullName
+$faultFile = $null
+if ($Suite -ne 'runtime') {
+    if (-not $FaultSetup) { throw 'Fault-test installer is required for the selected lifecycle suite.' }
+    $faultFile = (Get-Item -LiteralPath $FaultSetup).FullName
+}
 # Verify the actual release snapshot selected once by Get-UpgradeFixtures.
 # Only the released-upgrade suite consumes it; fresh-install tests need none.
 $selectedReleases = @()
@@ -564,7 +568,7 @@ try {
     $unrelatedUserHash = (Get-FileHash -LiteralPath $unrelatedUserLink -Algorithm SHA256).Hash
     $unrelatedStageHash = (Get-FileHash -LiteralPath $unrelatedStage -Algorithm SHA256).Hash
 
-    if ($Suite -in @('all','candidate')) {
+    if ($Suite -in @('all','candidate','runtime')) {
         # Run the new installed application interactions before the long
         # migration matrix, so an interaction failure is localized promptly.
         & $testExe --isolated-desktop --empty-fixture-clipboard
@@ -601,30 +605,32 @@ try {
             throw 'Fresh installation did not default to elevated automatic startup.'
         }
         Write-Host 'PASS: graphical installer registered Installed Apps and started elevated ClipPlus.'
-        # An untrusted normal-state marker for the real PID must not establish
-        # elevated application health when its protected marker is absent.
-        $normalMarker = Join-Path $context.NormalData 'ready.json'
-        New-Item -ItemType Directory -Path $context.NormalData -Force | Out-Null
-        if (Test-Path -LiteralPath $normalMarker) { throw 'Unexpected existing normal health marker on isolated runner.' }
-        $savedMarker = Get-Content -LiteralPath $readyPath -Raw
-        try {
-            Set-Content -LiteralPath $normalMarker -Value $savedMarker
-            Remove-Item -LiteralPath $readyPath
-            if ($null -ne (Get-ReadyInstance $context $elevatedStarted)) {
-                throw 'Normal-state readiness was incorrectly accepted for an elevated process.'
+        if ($Suite -ne 'runtime') {
+            # An untrusted normal-state marker for the real PID must not establish
+            # elevated application health when its protected marker is absent.
+            $normalMarker = Join-Path $context.NormalData 'ready.json'
+            New-Item -ItemType Directory -Path $context.NormalData -Force | Out-Null
+            if (Test-Path -LiteralPath $normalMarker) { throw 'Unexpected existing normal health marker on isolated runner.' }
+            $savedMarker = Get-Content -LiteralPath $readyPath -Raw
+            try {
+                Set-Content -LiteralPath $normalMarker -Value $savedMarker
+                Remove-Item -LiteralPath $readyPath
+                if ($null -ne (Get-ReadyInstance $context $elevatedStarted)) {
+                    throw 'Normal-state readiness was incorrectly accepted for an elevated process.'
+                }
+                $falseToken = $savedMarker | ConvertFrom-Json
+                $falseToken.elevated = $false
+                $falseToken.elevationType = 3
+                $falseToken | ConvertTo-Json | Set-Content -LiteralPath $readyPath
+                $verified = Get-ReadyInstance $context $elevatedStarted
+                if ($null -eq $verified -or -not $verified.elevated -or $verified.elevationType -ne $ready.elevationType) {
+                    throw 'Process privilege verification trusted marker token fields.'
+                }
+                Write-Host 'PASS: actual process token is authoritative; normal marker cannot satisfy elevated health.'
+            } finally {
+                Set-Content -LiteralPath $readyPath -Value $savedMarker
+                Remove-Item -LiteralPath $normalMarker -Force
             }
-            $falseToken = $savedMarker | ConvertFrom-Json
-            $falseToken.elevated = $false
-            $falseToken.elevationType = 3
-            $falseToken | ConvertTo-Json | Set-Content -LiteralPath $readyPath
-            $verified = Get-ReadyInstance $context $elevatedStarted
-            if ($null -eq $verified -or -not $verified.elevated -or $verified.elevationType -ne $ready.elevationType) {
-                throw 'Process privilege verification trusted marker token fields.'
-            }
-            Write-Host 'PASS: actual process token is authoritative; normal marker cannot satisfy elevated health.'
-        } finally {
-            Set-Content -LiteralPath $readyPath -Value $savedMarker
-            Remove-Item -LiteralPath $normalMarker -Force
         }
         & $testExe --isolated-desktop --installed-flow --shortcut WinV --database $database
         if ($LASTEXITCODE -ne 0) { throw "Installed interactive workflow failed ($LASTEXITCODE)." }
@@ -633,48 +639,54 @@ try {
         $savedPosition = (Get-Content -LiteralPath $settings -Raw | ConvertFrom-Json).WindowPosition
         if ($null -eq $savedPosition) { throw 'Dragged popup position was not persisted.' }
         $historyBefore = Snapshot-History
-        $oldExe = (Get-FileHash -LiteralPath $context.Exe -Algorithm SHA256).Hash
-        $oldMarker = (Get-FileHash -LiteralPath (Join-Path $context.Install 'clipplus-install.json') -Algorithm SHA256).Hash
-        $oldUninstaller = Read-Registration
-        $oldUninstallHash = (Get-FileHash -LiteralPath $oldUninstaller -Algorithm SHA256).Hash
-        $oldShortcutHash = (Get-FileHash -LiteralPath $context.Shortcut -Algorithm SHA256).Hash
-        $ownShortcut = $shell.CreateShortcut($context.Shortcut)
-        if ($ownShortcut.Arguments -notmatch [regex]::Escape($context.Task)) { throw 'Shortcut does not launch its own SID-scoped task.' }
-        $oldAppMarker = Join-Path $context.Install 'previous-package-smoke.txt'
-        Set-Content -LiteralPath $oldAppMarker -Value 'only in previous package'
-        $oldTaskXml = Export-ScheduledTask -TaskName $context.Task -TaskPath '\'
-        foreach ($fault in @('after-activation','cancel-install','after-move','interrupt-wizard','interrupt-rollback','corrupt-payload','missing-framework','activation-failure')) {
-            if ($fault -eq 'interrupt-wizard') {
-                Invoke-InterruptedWizard
-                Invoke-RecoveryWizard
-                Write-Host 'PASS: new wizard recovered abrupt termination before final commit.'
-            } elseif ($fault -eq 'interrupt-rollback') {
-                Invoke-InterruptedRollback $true
-            } elseif ($fault -in @('after-activation','cancel-install')) { Invoke-FailedWizard $fault }
-            else { Invoke-ScriptFixture $fault }
-            Assert-ForeignShortcut
-            $restoredUninstaller = Read-Registration
-            if ((Get-FileHash -LiteralPath $context.Exe -Algorithm SHA256).Hash -ne $oldExe -or
-                (Get-FileHash -LiteralPath (Join-Path $context.Install 'clipplus-install.json') -Algorithm SHA256).Hash -ne $oldMarker -or
-                (Get-FileHash -LiteralPath $restoredUninstaller -Algorithm SHA256).Hash -ne $oldUninstallHash -or
-                (Get-FileHash -LiteralPath $context.Shortcut -Algorithm SHA256).Hash -ne $oldShortcutHash -or
-                (Export-ScheduledTask -TaskName $context.Task -TaskPath '\') -ne $oldTaskXml -or
-                (Get-OwnedTask $context).State -ne 'Running' -or
-                -not (Test-Path -LiteralPath $oldAppMarker) -or
-                (Test-Path -LiteralPath $context.Transaction) -or
-                (Snapshot-History) -ne $historyBefore) {
-                throw "Failed upgrade did not restore app, task, uninstaller and history: $fault"
+        if ($Suite -ne 'runtime') {
+            $oldExe = (Get-FileHash -LiteralPath $context.Exe -Algorithm SHA256).Hash
+            $oldMarker = (Get-FileHash -LiteralPath (Join-Path $context.Install 'clipplus-install.json') -Algorithm SHA256).Hash
+            $oldUninstaller = Read-Registration
+            $oldUninstallHash = (Get-FileHash -LiteralPath $oldUninstaller -Algorithm SHA256).Hash
+            $oldShortcutHash = (Get-FileHash -LiteralPath $context.Shortcut -Algorithm SHA256).Hash
+            $ownShortcut = $shell.CreateShortcut($context.Shortcut)
+            if ($ownShortcut.Arguments -notmatch [regex]::Escape($context.Task)) { throw 'Shortcut does not launch its own SID-scoped task.' }
+            $oldAppMarker = Join-Path $context.Install 'previous-package-smoke.txt'
+            Set-Content -LiteralPath $oldAppMarker -Value 'only in previous package'
+            $oldTaskXml = Export-ScheduledTask -TaskName $context.Task -TaskPath '\'
+            foreach ($fault in @('after-activation','cancel-install','after-move','interrupt-wizard','interrupt-rollback','corrupt-payload','missing-framework','activation-failure')) {
+                if ($fault -eq 'interrupt-wizard') {
+                    Invoke-InterruptedWizard
+                    Invoke-RecoveryWizard
+                    Write-Host 'PASS: new wizard recovered abrupt termination before final commit.'
+                } elseif ($fault -eq 'interrupt-rollback') {
+                    Invoke-InterruptedRollback $true
+                } elseif ($fault -in @('after-activation','cancel-install')) { Invoke-FailedWizard $fault }
+                else { Invoke-ScriptFixture $fault }
+                Assert-ForeignShortcut
+                $restoredUninstaller = Read-Registration
+                if ((Get-FileHash -LiteralPath $context.Exe -Algorithm SHA256).Hash -ne $oldExe -or
+                    (Get-FileHash -LiteralPath (Join-Path $context.Install 'clipplus-install.json') -Algorithm SHA256).Hash -ne $oldMarker -or
+                    (Get-FileHash -LiteralPath $restoredUninstaller -Algorithm SHA256).Hash -ne $oldUninstallHash -or
+                    (Get-FileHash -LiteralPath $context.Shortcut -Algorithm SHA256).Hash -ne $oldShortcutHash -or
+                    (Export-ScheduledTask -TaskName $context.Task -TaskPath '\') -ne $oldTaskXml -or
+                    (Get-OwnedTask $context).State -ne 'Running' -or
+                    -not (Test-Path -LiteralPath $oldAppMarker) -or
+                    (Test-Path -LiteralPath $context.Transaction) -or
+                    (Snapshot-History) -ne $historyBefore) {
+                    throw "Failed upgrade did not restore app, task, uninstaller and history: $fault"
+                }
             }
-        }
-        Write-Host 'PASS: failed/canceled upgrades restored previous app, task, registration and real pinned history.'
+            Write-Host 'PASS: failed/canceled upgrades restored previous app, task, registration and real pinned history.'
 
-        Install-Wizard
-        $null = Read-Registration
-        if ((Snapshot-History) -ne $historyBefore) { throw 'Update changed pinned clip, original payload or settings.' }
-        $afterUpdate = (Get-Content -LiteralPath $settings -Raw | ConvertFrom-Json).WindowPosition
-        if ($afterUpdate.X -ne $savedPosition.X -or $afterUpdate.Y -ne $savedPosition.Y) { throw 'Update changed saved position.' }
-        Assert-ForeignShortcut
-        Write-Host 'PASS: Setup update preserved state and popup position.'
+            Install-Wizard
+            $null = Read-Registration
+            if ((Snapshot-History) -ne $historyBefore) { throw 'Update changed pinned clip, original payload or settings.' }
+            $afterUpdate = (Get-Content -LiteralPath $settings -Raw | ConvertFrom-Json).WindowPosition
+            if ($afterUpdate.X -ne $savedPosition.X -or $afterUpdate.Y -ne $savedPosition.Y) { throw 'Update changed saved position.' }
+            Assert-ForeignShortcut
+            Write-Host 'PASS: Setup update preserved state and popup position.'
+        } else {
+            Stop-ClipPlus $context
+            Start-ClipPlusAndVerify $context
+            if ((Snapshot-History) -ne $historyBefore) { throw 'Restart changed pinned clip, original payload or settings.' }
+        }
         & $testExe --isolated-desktop --installed-flow --shortcut WinV --database $database --verify-saved-geometry
         if ($LASTEXITCODE -ne 0) { throw "Restart geometry verification failed ($LASTEXITCODE)." }
 
@@ -684,26 +696,28 @@ try {
         if (Test-Path -LiteralPath $context.Shortcut) { throw 'Own SID shortcut survived uninstall.' }
         Assert-ForeignShortcut
         Write-Host 'PASS: standard uninstaller removed app, task and Installed Apps entry; history preserved.'
-        Write-Host 'PASS: different SID shortcut fixture remained unchanged throughout installation, rollback, update and uninstall.'
+        Write-Host 'PASS: different SID shortcut fixture remained unchanged throughout lifecycle.'
 
-        # Test the unchecked option on the actual account. Limited startup
-        # uses its ordinary token, which can itself be administrative under
-        # Windows policy when there is no split token.
-        $normalStarted = [DateTime]::UtcNow
-        Invoke-Wizard $setupFile "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS="""" /LOG=""$log"""
-        $installed = $true
-        $task = Get-OwnedTask $context
-        if ($task.Principal.RunLevel -ne 'Limited') { throw 'Unselected administrator option did not register limited startup.' }
-        $normalReady = Get-ReadyInstance $context $normalStarted
-        if ($null -eq $normalReady) { throw 'Limited startup has no matching readiness marker.' }
-        if ($normalReady.elevated) {
-            if ($normalReady.elevationType -ne 1) { throw 'Limited startup unexpectedly elevated a split token.' }
-            Write-Host 'PASS: Limited task used the account default token; Windows reports no split token (ordinary token is administrative).'
-        } else {
-            Write-Host 'PASS: optional normal startup runs without elevation.'
+        if ($Suite -ne 'runtime') {
+            # Test the unchecked option on the actual account. Limited startup
+            # uses its ordinary token, which can itself be administrative under
+            # Windows policy when there is no split token.
+            $normalStarted = [DateTime]::UtcNow
+            Invoke-Wizard $setupFile "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS="""" /LOG=""$log"""
+            $installed = $true
+            $task = Get-OwnedTask $context
+            if ($task.Principal.RunLevel -ne 'Limited') { throw 'Unselected administrator option did not register limited startup.' }
+            $normalReady = Get-ReadyInstance $context $normalStarted
+            if ($null -eq $normalReady) { throw 'Limited startup has no matching readiness marker.' }
+            if ($normalReady.elevated) {
+                if ($normalReady.elevationType -ne 1) { throw 'Limited startup unexpectedly elevated a split token.' }
+                Write-Host 'PASS: Limited task used the account default token; Windows reports no split token (ordinary token is administrative).'
+            } else {
+                Write-Host 'PASS: optional normal startup runs without elevation.'
+            }
+            Remove-Wizard
+            $installed = $false
         }
-        Remove-Wizard
-        $installed = $false
         Clear-SyntheticProfiles
         Assert-ForeignShortcut
     }
