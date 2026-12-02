@@ -8,7 +8,7 @@ internal static partial class Program
     private static void VerifyNativeClipboard(HwndSource first, HwndSource second,
         WindowsClipboard sender, WindowsClipboard receiver, Func<int> notifications)
     {
-        var text = "ClipPlus synthetic Unicode: سلام 🧪";
+        var text = "ClipPlus probe Unicode: سلام 🧪";
         var fragment = "<html><body><!--StartFragment--><b>ClipPlus</b><!--EndFragment--></body></html>";
         var headerTemplate = "Version:1.0\r\nStartHTML:{0:D10}\r\nEndHTML:{1:D10}\r\nStartFragment:{2:D10}\r\nEndFragment:{3:D10}\r\n";
         var headerSize = Encoding.UTF8.GetByteCount(string.Format(headerTemplate, 0, 0, 0, 0));
