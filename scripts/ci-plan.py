@@ -329,16 +329,46 @@ def same_validation_policy(previous, current):
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
 
 
-def eligible_run(run, pr, base, current_run, repo_id):
+def eligible_run(run, pr, current_run, repo_id):
     if (run.get("id") == current_run or run.get("event") != "pull_request"
             or run.get("status") != "completed" or run.get("path") != ".github/workflows/ci.yml"
             or (run.get("head_repository") or {}).get("id") != repo_id
             or (run.get("repository") or {}).get("id") != repo_id):
         return False
-    return any(p.get("number") == pr["number"] and p.get("base", {}).get("sha") == base
-               and p.get("head", {}).get("sha") == run.get("head_sha")
+    # The embedded pull_requests payload is a live PR association; GitHub
+    # updates its base/head SHA even for completed historical runs.
+    return any(p.get("number") == pr["number"]
                and p.get("head", {}).get("repo", {}).get("id") == repo_id
+               and p.get("base", {}).get("repo", {}).get("id") == repo_id
                for p in run.get("pull_requests", []))
+
+
+def recorded_context(log):
+    markers = []
+    for line in log.splitlines():
+        match = re.fullmatch(r"\S+ CI_SCOPE_CONTEXT (.+)", line)
+        if match:
+            markers.append(match[1])
+    if len(markers) != 1:
+        return None
+    try:
+        return json.loads(markers[0])
+    except ValueError:
+        return None
+
+
+def prior_context_matches(repository, jobs, expected):
+    plans = [job for job in jobs if job.get("name") == "Select affected checks"
+             and job.get("conclusion") == "success"]
+    if len(plans) != 1:
+        return False
+    # Read the exact successful plan job's immutable log, not the mutable PR
+    # object or a new artifact on every lightweight classification.
+    log = subprocess.check_output(
+        ["gh", "api", "--allow-escape-sequences",
+         f"repos/{repository}/actions/jobs/{plans[0]['id']}/logs"],
+        timeout=30).decode("utf-8", errors="replace")
+    return recorded_context(log) == expected
 
 
 def api(endpoint, *args):
@@ -386,13 +416,20 @@ def reuse_evidence(selected):
                 or pr["head"]["repo"]["id"] != repo_id or not ancestor(base, head)):
             return {}
         current_run = int(os.environ["GITHUB_RUN_ID"])
+        tree = git("rev-parse", "HEAD^{tree}").decode().strip()
+        if tree != git("rev-parse", f"{head}^{{tree}}").decode().strip():
+            return {}
+        context = {"repo": repo_id, "pr": pr["number"], "base": base,
+                   "head": head, "tree": tree, "run": current_run,
+                   "attempt": int(os.environ["GITHUB_RUN_ATTEMPT"])}
+        print("CI_SCOPE_CONTEXT " + json.dumps(context, sort_keys=True), flush=True)
         # Recent history is an optional optimization; missing/older evidence
         # simply causes the corresponding check to run. No validation is lost.
         runs = api(f"repos/{repository}/actions/workflows/ci.yml/runs", "--method", "GET",
                    "-f", "event=pull_request", "-f", "status=completed",
                    "-f", f"branch={pr['head']['ref']}", "-F", "per_page=50")["workflow_runs"]
         for run in runs:
-            if not eligible_run(run, pr, base, current_run, repo_id):
+            if not eligible_run(run, pr, current_run, repo_id):
                 continue
             previous = run["head_sha"]
             if not ancestor(base, previous) or not same_validation_policy(previous, "HEAD"):
@@ -408,7 +445,15 @@ def reuse_evidence(selected):
                        "--method", "GET", "-F", "per_page=100")["jobs"]
             direct = [job for job in jobs if job.get("head_sha") == previous
                       and job.get("run_id") == run["id"] and job.get("run_attempt") == run["run_attempt"]]
-            for check in sorted(unaffected & passed_checks(direct)):
+            passed = unaffected & passed_checks(direct)
+            if not passed:
+                continue
+            expected = dict(context, head=previous,
+                            tree=git("rev-parse", f"{previous}^{{tree}}").decode().strip(),
+                            run=run["id"], attempt=run["run_attempt"])
+            if not prior_context_matches(repository, direct, expected):
+                continue
+            for check in sorted(passed):
                 if check == "upgrades" and not matching_upgrades(run["id"], repository, current_snapshot):
                     continue
                 reused[check] = {"run": run["id"], "head": previous, "attempt": run["run_attempt"]}

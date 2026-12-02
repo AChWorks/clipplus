@@ -1,4 +1,5 @@
 """Exercise scope routing, merge-parent diff, and release-artifact eligibility."""
+import json
 import importlib.util
 import os
 from pathlib import Path
@@ -303,13 +304,28 @@ class EvidenceTests(unittest.TestCase):
         pr = {"number": 8}
         run = {"id": 4, "event": "pull_request", "status": "completed", "path": ".github/workflows/ci.yml",
                "head_sha": "head", "repository": {"id": 1}, "head_repository": {"id": 1},
-               "pull_requests": [{"number": 8, "base": {"sha": "base"},
-                                  "head": {"sha": "head", "repo": {"id": 1}}}]}
-        self.assertTrue(ci.eligible_run(run, pr, "base", 5, 1))
-        self.assertFalse(ci.eligible_run(run, pr, "other", 5, 1))
-        self.assertFalse(ci.eligible_run(run, pr, "base", 4, 1))
-        self.assertFalse(ci.eligible_run(run, {"number": 9}, "base", 5, 1))
-        self.assertFalse(ci.eligible_run(dict(run, head_repository={"id": 2}), pr, "base", 5, 1))
+               "pull_requests": [{"number": 8, "base": {"sha": "new-base", "repo": {"id": 1}},
+                                  "head": {"sha": "new-head", "repo": {"id": 1}}}]}
+        self.assertTrue(ci.eligible_run(run, pr, 5, 1))
+        self.assertFalse(ci.eligible_run(run, pr, 4, 1))
+        self.assertFalse(ci.eligible_run(run, {"number": 9}, 5, 1))
+        self.assertFalse(ci.eligible_run(dict(run, head_repository={"id": 2}), pr, 5, 1))
+
+    def test_recorded_context_proves_original_base_tree_and_attempt(self):
+        expected = dict(repo=1, pr=8, base="base", head="head", tree="tree",
+                        run=4, attempt=1)
+        marker = "2026-01-01T00:00:00Z CI_SCOPE_CONTEXT " + json.dumps(expected)
+        jobs = [dict(name="Select affected checks", conclusion="success", id=10)]
+        with patch.object(ci.subprocess, "check_output", return_value=marker.encode()):
+            self.assertTrue(ci.prior_context_matches("owner/repo", jobs, expected))
+            for change in (dict(base="new-base"), dict(head="new-head"),
+                           dict(tree="new-tree"), dict(attempt=2), dict(pr=9)):
+                self.assertFalse(ci.prior_context_matches(
+                    "owner/repo", jobs, dict(expected, **change)))
+            self.assertFalse(ci.prior_context_matches("owner/repo", [], expected))
+        self.assertIsNone(ci.recorded_context(marker + "\n" + marker))
+        self.assertIsNone(ci.recorded_context("no marker"))
+        self.assertIsNone(ci.recorded_context("2026-01-01T00:00:00Z CI_SCOPE_CONTEXT {"))
 
     def test_parser_unavailable_never_exempts_source(self):
         pair = {"path": "src/ClipPlus/Native.cs", "before": "class A {}", "after": "// note\nclass A {}"}
