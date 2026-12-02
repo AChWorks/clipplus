@@ -18,6 +18,7 @@ public sealed class StoreTests
         Assert.Equal(pin, rows[0].Id);
         Assert.Equal("item 124", rows[1].Text);
         Assert.Equal("item 25", rows[rows.Count - 1].Text);
+        Assert.All(rows.Skip(1), item => Assert.False(item.Pinned));
         store.ClearRecent();
         Assert.Equal(pin, Assert.Single(store.List()).Id);
     }
