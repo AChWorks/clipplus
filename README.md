@@ -69,11 +69,7 @@ dotnet build tests/ClipPlus.WindowsSmoke/ClipPlus.WindowsSmoke.csproj -c Release
 pwsh -File scripts/Build-Package.ps1
 ```
 
-The package script produces both executables, SHA-256 files, the project license and third-party notices in `artifacts/`. Automatic PR CI runs only checks affected by the effective change. Informational documentation-only PRs do not start CI, and merging a reviewed PR does not automatically repeat its checks. Embedded licenses are actual build inputs, not informational documentation.
-
-For release qualification, use Actions > **Build and test** > **Run workflow**, mode `release`, on the intended candidate. The verified six-file `ClipPlus-Windows` artifact is emitted only after complete functional qualification, including the rolling three-release installer window and original package checksum verification. Use mode `performance` for focused WPF measurements, optionally with an exact compatible baseline SHA. See [CI selection and Windows acceptance](docs/WINDOWS-ACCEPTANCE.md#ci-selection-and-release-qualification) for relevant suites, local reproduction and evidence requirements. Official downloads come from [Releases](https://github.com/AChWorks/clipplus/releases).
-
-Validation covers the available Windows Server CI environment and representative hands-on testing. It does not establish complete compatibility with every Windows 10/11 client edition, older Framework version, privilege configuration or mixed-DPI desktop. See the [release notes](https://github.com/AChWorks/clipplus/releases/latest) and [Windows acceptance checklist](docs/WINDOWS-ACCEPTANCE.md) for the precise evidence boundary.
+The package script writes the executables, checksums, license and notices to artifacts/. PR CI selects affected tests and reuses applicable successful evidence; informational documentation-only PRs do not start CI. Proven source comments and display-only copy need only lightweight classification. For release qualification, targeted local validation and benchmarks, see [CI selection and Windows acceptance](docs/WINDOWS-ACCEPTANCE.md#ci-selection-and-release-qualification). Official downloads and compatibility evidence come from [Releases](https://github.com/AChWorks/clipplus/releases).
 
 ## License and development
 

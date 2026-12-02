@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("ci_plan", ROOT / "scripts/ci-plan.py")
@@ -29,7 +30,7 @@ class ScopeTests(unittest.TestCase):
         self.assertEqual({key for key, value in result.items() if value}, {"core"})
 
     def test_native_test_only(self):
-        for path, suite in (("Program.PreservationMedia.cs", "clipboard"), ("Program.Width.cs", "ui")):
+        for path, suite in (("Program.PreservationMedia.cs", "clipboard"), ("Program.Clipboard.cs", "clipboard"), ("Program.Width.cs", "ui"), ("Program.UI.cs", "ui"), ("Program.Notices.cs", "notices")):
             with self.subTest(path=path):
                 result = ci.plan(["tests/ClipPlus.WindowsSmoke/" + path])
                 self.assertEqual(result["native"], suite)
@@ -124,9 +125,189 @@ class ScopeTests(unittest.TestCase):
             previous = Path.cwd()
             try:
                 os.chdir(path)
-                self.assertEqual(set(ci.changed_paths()), {"src/old.cs", "src/new.cs", "src/deleted.cs"})
+                self.assertEqual(set(ci.effective_changes()[0]), {"src/old.cs", "src/new.cs", "src/deleted.cs"})
             finally:
                 os.chdir(previous)
+
+
+class ContentTests(unittest.TestCase):
+    XAML = """<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+        <Window.Resources><ResourceDictionary/></Window.Resources>
+        <StackPanel>
+            <Button x:Name="ClearButton" Content="Clear" AutomationProperties.Name="Clear recent items"/>
+            <Button ToolTip="Close (Esc)"/>
+            <TextBlock x:Name="SearchPlaceholder" Text="Search clipboard..."/>
+            <TextBlock Text="&#xE721;" FontFamily="Segoe MDL2 Assets"/>
+            <TextBox x:Name="SearchBox" Height="34"/>
+        </StackPanel>
+    </Window>"""
+
+    @staticmethod
+    def pair(path, before, after):
+        return dict(path=path, before=before, after=after)
+
+    def test_csharp_comments_and_directives(self):
+        pairs = [
+            self.pair("src/ClipPlus/Native.cs", 'class A { int X = 1; }',
+                      '// Added documentation\nclass A { /* note */ int X = 1; }'),
+            self.pair("src/ClipPlus/ShortcutManager.cs", '#if NETFRAMEWORK\nclass A { int X=1; }\n#else\nclass A { int X=2; }\n#endif',
+                      '#if NETFRAMEWORK\n// note\nclass A { int X=1; }\n#else\n// note\nclass A { int X=2; }\n#endif'),
+            self.pair("src/ClipPlus/WindowsClipboard.cs", 'class A { string X = "//old"; }',
+                      'class A { string X = "//new"; }'),
+            self.pair("src/ClipPlus.Core/SqlitePlatform.cs", '#if NETFRAMEWORK\nclass A { int X=1; }\n#else\nclass A { int X=2; }\n#endif',
+                      '#if NETFRAMEWORK\nclass A { int X=1; }\n#else\nclass A { int X=3; }\n#endif'),
+            self.pair("src/ClipPlus/StateDirectory.cs", '#if CUSTOM\nclass A { int X=1; }\n#endif',
+                      '#if CUSTOM\nclass A { int X=2; }\n#endif'),
+            self.pair("src/ClipPlus/StartupTask.cs", '#if NETFRAMEWORK\nclass A {}\n#endif',
+                      '#if !NETFRAMEWORK\nclass A {}\n#endif'),
+            self.pair("src/ClipPlus/HistoryList.cs", 'class A { string X = """\n//old\n"""; }',
+                      'class A { string X = """\n//new\n"""; }'),
+        ]
+        self.assertEqual(ci.equivalent_sources(pairs), {pairs[0]["path"], pairs[1]["path"]})
+
+    def test_csharp_display_copy_and_functional_strings(self):
+        path = "src/ClipPlus/PopupWindow.Quick.cs"
+        original = 'class A { void M() { EmptyLabel.Text = ready ? "No items" : "No matches"; } }'
+        self.assertEqual(ci.equivalent_sources([self.pair(path, original,
+            original.replace("No items", "Nothing saved").replace("No matches", "Nothing found"))]), {path})
+        for changed in (original.replace("No matches", "No items"),
+                        original.replace("No matches", ""),
+                        original.replace("ready ?", "!ready ?"),
+                        original.replace("EmptyLabel.Text", "SearchBox.Text"),
+                        original.replace('"No matches"', 'GetMessage()')):
+            self.assertEqual(ci.equivalent_sources([self.pair(path, original, changed)]), set())
+        pairs = [
+            self.pair("src/ClipPlus/PopupWindow.xaml.cs", 'class A { void M() { SearchPlaceholder.Text = "Find"; } }',
+                      'class A { void M() { SearchPlaceholder.Text = "Search"; } }'),
+            self.pair("src/ClipPlus/App.xaml.cs", 'class A { void M() { SearchPlaceholder.Text = "Find"; } }',
+                      'class A { void M() { SearchPlaceholder.Text = "Search"; } }'),
+            self.pair("src/ClipPlus.Core/ClipStore.cs", 'class A { bool M(string name) => name == "Pinned"; }',
+                      'class A { bool M(string name) => name == "Other"; }'),
+        ]
+        self.assertEqual(ci.equivalent_sources(pairs), {pairs[0]["path"]})
+
+    def test_powershell_comments_requirements_and_literals(self):
+        pairs = [
+            self.pair("scripts/Install.ps1", '#Requires -Version 7.0\nWrite-Host "ready"\n',
+                      '#Requires -Version 7.0\n# note\nWrite-Host "ready" # changed\n'),
+            self.pair("scripts/Setup.Common.ps1", '#Requires -Version 7.0\nWrite-Host "ready"',
+                      '#Requires -Version 5.1\nWrite-Host "ready"'),
+            self.pair("scripts/Uninstall.ps1", '$s = @\'\n# old\n\'@\n', '$s = @\'\n# new\n\'@\n'),
+            self.pair("scripts/UserShortcut.ps1", 'Write-Host "ready" "next"\n',
+                      'Write-Host "ready"\n"next"\n'),
+        ]
+        self.assertEqual(ci.equivalent_sources(pairs), {pairs[0]["path"]})
+
+    def test_xml_and_python_comments_and_copy(self):
+        path = "src/ClipPlus/PopupWindow.xaml"
+        original = self.XAML
+        for changed in (original.replace('Content="Clear"', 'Content="Clear recent"'),
+                        original.replace('Content="Clear"', 'Content="\u067e\u0627\u06a9\u200c\u0633\u0627\u0632\u06cc"'),
+                        original.replace('Text="Search clipboard..."', 'Text="Search copied text..."'),
+                        original.replace('ToolTip="Close (Esc)"', 'ToolTip="Dismiss (Esc)"'),
+                        original.replace('<Window.Resources>', '<Window.Resources>\n<!-- note -->')):
+            self.assertEqual(ci.equivalent_sources([self.pair(path, original, changed)]), {path})
+        for changed in (original.replace('Content="Clear"', 'Content="{Binding Clear}"'),
+                        original.replace('Content="Clear"', 'Content="_Clear"'),
+                        original.replace('AutomationProperties.Name="Clear recent items"', 'AutomationProperties.Name="Erase"'),
+                        original.replace('Text="&#xE721;"', 'Text="&#xE722;"'),
+                        original.replace('Height="34"', 'Height="35"'),
+                        original.replace('x:Name="SearchBox"', 'x:Name="SearchBox2"')):
+            self.assertEqual(ci.equivalent_sources([self.pair(path, original, changed)]), set())
+        pairs = [
+            self.pair("Directory.Build.props", '<Project><PropertyGroup><Nullable>enable</Nullable></PropertyGroup></Project>',
+                      '<Project>\n<!-- note -->\n<PropertyGroup><Nullable>enable</Nullable></PropertyGroup></Project>'),
+            self.pair("src/ClipPlus.Core/ClipPlus.Core.csproj", '<Project><Version>1</Version></Project>', '<Project><Version>2</Version></Project>'),
+            self.pair("scripts/Generate-Icon.py", '# note\nx = "# not a comment"\n', '# other\nx = "# not a comment"\n'),
+            self.pair("scripts/example.py", 'x = "# old"\n', 'x = "# new"\n'),
+            self.pair("scripts/example2.py", '#coding: utf-8\nx=1\n', '#coding: latin-1\nx=1\n'),
+            self.pair("src/ClipPlus/app.manifest", '<?xml version="1.0"?><assembly/>',
+                      '<?xml version="1.0"?><?tool changed?><assembly/>'),
+        ]
+        self.assertEqual(ci.equivalent_sources(pairs), {pairs[0]["path"], pairs[2]["path"]})
+
+    def test_actual_git_content_diff_mode_and_mixed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            def git(*args):
+                return subprocess.check_output(["git", "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", *args], cwd=path)
+            git("init", "-q", "-b", "main")
+            (path / "src/ClipPlus").mkdir(parents=True)
+            (path / "src/ClipPlus.Core").mkdir(parents=True)
+            (path / "scripts").mkdir()
+            xaml = path / "src/ClipPlus/PopupWindow.xaml"
+            source = path / "src/ClipPlus.Core/ClipPayload.cs"
+            script = path / "scripts/Install.ps1"
+            xaml.write_text(self.XAML)
+            source.write_text("class A { int X=1; }\n")
+            script.write_bytes(b"\xef\xbb\xbfWrite-Host 'ready'\n")
+            (path / "README.md").write_text("before")
+            git("add", ".")
+            git("commit", "-qm", "base")
+            xaml.write_text(xaml.read_text().replace('Content="Clear"', 'Content="Clear recent"'))
+            source.write_text("// comment\nclass A { int X=2; }\n")
+            script.write_bytes(b"Write-Host 'ready'\n")
+            (path / "README.md").write_text("after")
+            git("commit", "-qam", "mixed")
+            previous = Path.cwd()
+            try:
+                os.chdir(path)
+                functional, copy = ci.effective_changes("HEAD^", "HEAD")
+                self.assertEqual(set(functional), {"src/ClipPlus.Core/ClipPayload.cs", "scripts/Install.ps1"})
+                self.assertEqual(copy, ["src/ClipPlus/PopupWindow.xaml"])
+                git("update-index", "--chmod=+x", "src/ClipPlus/PopupWindow.xaml")
+                git("commit", "-qm", "mode")
+                self.assertEqual(ci.effective_changes("HEAD^", "HEAD"), (["src/ClipPlus/PopupWindow.xaml"], []))
+            finally:
+                os.chdir(previous)
+
+
+class EvidenceTests(unittest.TestCase):
+    @staticmethod
+    def job(name, status="success", steps=()):
+        return dict(name=name, conclusion=status,
+                    steps=[dict(name=n, conclusion=s) for n, s in steps])
+
+    def test_only_actually_executed_successful_groups(self):
+        jobs = [self.job("Core tests (Windows)", "skipped"),
+                self.job("Selected native Windows checks", steps=[
+                    ("Native clipboard smoke", "success"), ("Native ui smoke", "skipped"),
+                    ("Native notices smoke", "success")]),
+                self.job("Lifecycle (candidate)"), self.job("Lifecycle (fresh-faults)", "failure"),
+                self.job("Lifecycle (releases)", "cancelled")]
+        self.assertEqual(ci.passed_checks(jobs), {"clipboard", "notices", "runtime"})
+        jobs += [self.job("Lifecycle (fresh-faults)"), self.job("Lifecycle (releases)")]
+        self.assertEqual(ci.passed_checks(jobs), {"clipboard", "notices", "runtime", "installer", "upgrades"})
+
+    def test_impact_and_release_gate(self):
+        self.assertEqual(ci.invalidated_checks(["tests/ClipPlus.Tests/StoreTests.cs"]), {"core"})
+        self.assertEqual(ci.invalidated_checks(["src/ClipPlus/PopupWindow.xaml"]),
+                         {"ui", "runtime", "installer", "package"})
+        self.assertIn("upgrades", ci.invalidated_checks(["src/ClipPlus.Core/Preferences.cs"]))
+        self.assertNotIn("core", ci.requested_checks(["src/ClipPlus/ClipPlus.csproj"]))
+        self.assertEqual(ci.plan([".github/workflows/ci.yml"], reused=ci.RELEASE | {"benchmark","routing"}),
+                         ci.plan([]))
+        self.assertFalse(ci.plan([".github/workflows/ci.yml"], reused={"core"})["release"])
+        self.assertTrue(ci.plan(mode="release", reused=ci.RELEASE)["release"])
+        self.assertTrue(ci.plan(["docs/data.json"])["release"])
+
+    def test_prior_identity_is_bound_to_pr_base_and_repository(self):
+        pr = {"number": 8}
+        run = {"id": 4, "event": "pull_request", "status": "completed", "path": ".github/workflows/ci.yml",
+               "head_sha": "head", "repository": {"id": 1}, "head_repository": {"id": 1},
+               "pull_requests": [{"number": 8, "base": {"sha": "base"},
+                                  "head": {"sha": "head", "repo": {"id": 1}}}]}
+        self.assertTrue(ci.eligible_run(run, pr, "base", 5, 1))
+        self.assertFalse(ci.eligible_run(run, pr, "other", 5, 1))
+        self.assertFalse(ci.eligible_run(run, pr, "base", 4, 1))
+        self.assertFalse(ci.eligible_run(run, {"number": 9}, "base", 5, 1))
+        self.assertFalse(ci.eligible_run(dict(run, head_repository={"id": 2}), pr, "base", 5, 1))
+
+    def test_parser_unavailable_never_exempts_source(self):
+        pair = {"path": "src/ClipPlus/Native.cs", "before": "class A {}", "after": "// note\nclass A {}"}
+        with patch.object(ci.subprocess, "check_output", side_effect=FileNotFoundError("pwsh")):
+            self.assertEqual(ci.equivalent_sources([pair]), set())
 
 
 if __name__ == "__main__":

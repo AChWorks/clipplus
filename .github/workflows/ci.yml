@@ -4,7 +4,7 @@ on:
     paths:
       - '**'
       - '!README.md'
-      - '!docs/**'
+      - '!docs/**/*.md'
       - 'docs/licenses/**'
       - '!achworks.yaml'
       - '!.gitignore'
@@ -28,6 +28,9 @@ jobs:
   plan:
     name: Select affected checks
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     outputs:
       core: ${{ steps.scope.outputs.core }}
       native: ${{ steps.scope.outputs.native }}
@@ -40,11 +43,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 2
+          fetch-depth: 0
       - name: Resolve effective change scope
         id: scope
         env:
           MODE: ${{ inputs.mode || 'pr' }}
+          GH_TOKEN: ${{ github.token }}
           PERFORMANCE_BASE: ${{ inputs.performance_base || '' }}
         run: python3 -B scripts/ci-plan.py --mode "$MODE" --performance-base "$PERFORMANCE_BASE"
       - name: Check validation routing
@@ -146,18 +150,24 @@ jobs:
         if: needs.build.result == 'skipped' && needs.plan.outputs.package == 'true'
         shell: pwsh
         run: ./scripts/Build-Package.ps1
-      - name: Run selected Framework native smoke suites
-        if: needs.plan.outputs.native != ''
+      - name: Native clipboard smoke
+        if: contains(needs.plan.outputs.native, 'clipboard')
         shell: pwsh
-        env:
-          NATIVE_SUITES: ${{ needs.plan.outputs.native }}
         run: |
-          $suites = @($env:NATIVE_SUITES -split ',')
-          if ($suites.Count -eq 3) { $suites = @('all') }
-          foreach ($suite in $suites) {
-            & ./tests/ClipPlus.WindowsSmoke/bin/Release/net472/ClipPlus.WindowsSmoke.exe --isolated-desktop --native-suite $suite
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
+          & ./tests/ClipPlus.WindowsSmoke/bin/Release/net472/ClipPlus.WindowsSmoke.exe --isolated-desktop --native-suite clipboard
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Native ui smoke
+        if: contains(needs.plan.outputs.native, 'ui')
+        shell: pwsh
+        run: |
+          & ./tests/ClipPlus.WindowsSmoke/bin/Release/net472/ClipPlus.WindowsSmoke.exe --isolated-desktop --native-suite ui
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Native notices smoke
+        if: contains(needs.plan.outputs.native, 'notices')
+        shell: pwsh
+        run: |
+          & ./tests/ClipPlus.WindowsSmoke/bin/Release/net472/ClipPlus.WindowsSmoke.exe --isolated-desktop --native-suite notices
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Measure WPF performance when requested or benchmark changes
         if: needs.plan.outputs.benchmark == 'true'
         shell: pwsh
