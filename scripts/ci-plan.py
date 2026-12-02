@@ -29,89 +29,118 @@ UI_TESTS = {
 CLIPBOARD_TESTS = {"Program.Clipboard.cs", "Program.Preservation.cs", "Program.PreservationMedia.cs"}
 UI_FILES = {
     "HistoryList.cs", "OutsideClickMonitor.cs",
-    "ShortcutManager.cs", "FloatingIconWindow.xaml", "FloatingIconWindow.xaml.cs",
+    "FloatingIconWindow.xaml", "FloatingIconWindow.xaml.cs",
 }
 PACKAGE_FILES = {"ClipPlus.csproj", "AssemblyInfo.cs", "app.manifest", "FodyWeavers.xml"}
 
 
-def checks_for(path):
+def input_checks(path, *, evidence=False):
+    """Direct selection and additional consumers of the same changed input.
+
+    Evidence-only consumers invalidate an existing obligation; they do not
+    introduce new automatic benchmark/rolling-upgrade obligations.
+    """
+    def impact(requested, *additional):
+        if not evidence:
+            return requested
+        affected = requested | set(additional)
+        # A candidate lifecycle exercises the packaged runtime. Changes to
+        # installer/package inputs also affect existing release upgrades.
+        if affected & {"installer", "package"}:
+            affected |= {"installer", "runtime", "package", "upgrades"}
+        elif "runtime" in affected:
+            affected |= {"installer", "package"}
+        return affected
+
+    def runtime_product(requested, *, measured=False):
+        # Candidate startup, capture and WPF initialization run against both
+        # existing released profiles and fresh profiles. The benchmark builds
+        # its own PopupWindow and in-memory Core store, without the installer.
+        additional = ("upgrades", "benchmark") if measured else ("upgrades",)
+        return impact(requested, *additional)
+
     if path == "tests/test_ci_plan.py":
-        return {"routing"}
+        return impact({"routing"})
     if path.startswith(".github/workflows/"):
-        return FULL | {"benchmark"}
+        return impact(FULL | {"benchmark"})
     if path == "LICENSE" or path.startswith("docs/licenses/"):
-        return {"notices", "package"}
+        return impact({"notices", "package"})
     if path in DOCUMENTATION or (path.startswith("docs/") and path.endswith(".md")):
         return set()
     if path == "scripts/Generate-Icon.py" or path == "src/ClipPlus/Assets/ClipPlus.svg":
-        return {"icon"}
+        return impact({"icon"})
     if path == "src/ClipPlus.Core/ClipPlus.Core.csproj":
-        return set(RELEASE)
+        return runtime_product(RELEASE, measured=True)
     if path == "src/ClipPlus.Core/ClipPayload.cs":
-        return {"core", "clipboard", "ui", "runtime", "upgrades"}
+        return runtime_product({"core", "clipboard", "ui", "runtime", "upgrades"}, measured=True)
     if path in {"src/ClipPlus.Core/ClipStore.cs", "src/ClipPlus.Core/Preferences.cs",
                 "src/ClipPlus.Core/SqlitePlatform.cs"}:
-        return {"core", "ui", "runtime", "upgrades"}
+        return runtime_product({"core", "ui", "runtime", "upgrades"}, measured=True)
     if path.startswith("src/ClipPlus.Core/"):
-        return set(FULL)
+        return runtime_product(FULL, measured=True)
     if path.startswith("src/ClipPlus/"):
         name = path.removeprefix("src/ClipPlus/")
         if name in PACKAGE_FILES:
             # Target/framework, dependencies and package identity affect the
-            # executable, installer and embedded notices.
-            return NATIVE | INSTALL | {"package"}
+            # executable, installer, benchmark build and embedded notices.
+            return runtime_product(NATIVE | INSTALL | {"package"}, measured=True)
         if name == "ThirdPartyNotices.cs":
-            return {"notices", "package"}
+            return impact({"notices", "package"})
         if name in {"StartupTask.cs", "StateDirectory.cs"}:
-            return {"ui", "runtime"} | INSTALL
+            return runtime_product({"ui", "runtime"} | INSTALL)
         if name == "WindowsClipboard.Preservation.cs":
-            return {"clipboard", "runtime"}
-        if name in {"WindowsClipboard.cs", "ImagePreview.cs"} or name.startswith("WindowsClipboard."):
-            return {"clipboard", "ui", "runtime"}
-        if name.startswith("PopupWindow.") or name == "PopupWindow.xaml" or name in UI_FILES:
+            return runtime_product({"clipboard", "runtime"})
+        if name == "WindowsClipboard.cs" or name.startswith("WindowsClipboard."):
+            return runtime_product({"clipboard", "ui", "runtime"})
+        if name == "ImagePreview.cs":
+            return runtime_product({"clipboard", "ui", "runtime"}, measured=True)
+        if name == "ShortcutManager.cs":
+            return runtime_product({"ui", "runtime"})
+        if name.startswith("PopupWindow.") or name in UI_FILES:
             # UI smoke also exercises shortcut, image and native capture interaction.
-            return {"ui", "runtime"}
+            return runtime_product({"ui", "runtime"}, measured=True)
         if name.startswith("Assets/"):
-            return {"icon", "ui", "runtime"}
+            return runtime_product({"icon", "ui", "runtime"}, measured=True)
         if name == "App.xaml":
-            return {"ui", "runtime"}
+            return runtime_product({"ui", "runtime"}, measured=True)
         if name in {"App.xaml.cs", "Native.cs", "FrameworkCompatibility.cs"}:
-            return NATIVE | INSTALL | {"runtime"}
-        return set(FULL)
+            return runtime_product(NATIVE | INSTALL | {"runtime"}, measured=True)
+        return runtime_product(FULL, measured=True)
     if path.startswith("tests/ClipPlus.Tests/"):
-        return {"core"}
+        return impact({"core"})
     if path.startswith("tests/ClipPlus.WindowsSmoke/"):
         name = path.removeprefix("tests/ClipPlus.WindowsSmoke/")
         if name in UI_TESTS:
-            return {"ui"}
+            return impact({"ui"})
         if name in CLIPBOARD_TESTS:
-            return {"clipboard"}
+            return impact({"clipboard"})
         if name == "Program.Notices.cs":
-            return {"notices"}
+            return impact({"notices"})
         if name == "Program.Benchmark.cs":
-            return {"benchmark"}
+            return impact({"benchmark"})
         if name == "InstalledFlow.Preservation.cs":
-            return {"runtime"}
+            return impact({"runtime"})
         if name == "InstalledFlow.Quick.cs":
             # Also contains the independent target used by native WPF smoke.
-            return {"runtime", "ui"}
+            return impact({"runtime", "ui"})
         if name == "Program.Profiles.cs":
-            return {"installer", "upgrades"}
+            return impact({"installer", "upgrades"})
         # Main dispatch, shared helpers and harness project feed every consumer.
-        return NATIVE | {"installer", "upgrades", "benchmark"}
+        return impact(NATIVE | {"installer", "upgrades", "benchmark"})
     if path == "tests/Get-UpgradeFixtures.ps1":
-        return {"upgrades", "syntax"}
+        return impact({"upgrades", "syntax"})
     if path == "tests/Shortcut-Completion-Smoke.ps1":
-        return {"shortcut", "syntax"}
+        return impact({"shortcut", "syntax"})
     if path == "tests/Install-Smoke.ps1":
-        return {"installer", "upgrades", "syntax"}
+        return impact({"installer", "upgrades", "syntax"})
     if path == "scripts/Build-Package.ps1" or path.startswith("installer/"):
-        return {"package", "installer", "upgrades", "syntax"}
+        return impact({"package", "installer", "upgrades", "syntax"})
     if path in {"scripts/Install.ps1", "scripts/Uninstall.ps1", "scripts/Invoke-Setup.ps1"}:
-        return {"installer", "upgrades", "syntax"}
+        return impact({"installer", "upgrades", "syntax"})
     if path in {"scripts/Setup.Common.ps1", "scripts/UserShortcut.ps1"}:
-        return set(INSTALL)
-    return set(FULL)
+        return impact(INSTALL)
+    # Unknown shared inputs may also change the measured build.
+    return impact(FULL, "benchmark")
 
 
 def requested_checks(paths=(), mode="pr", performance_base="", nonfunctional=()):
@@ -120,7 +149,7 @@ def requested_checks(paths=(), mode="pr", performance_base="", nonfunctional=())
     elif mode == "performance":
         selected = {"benchmark"}
     elif mode == "pr":
-        selected = set().union(*(checks_for(path) for path in paths))
+        selected = set().union(*(input_checks(path) for path in paths))
     else:
         raise ValueError(f"Unknown validation mode: {mode}")
     if mode == "pr" and "src/ClipPlus/Assets/ClipPlusIcon.xaml" in nonfunctional:
@@ -160,7 +189,7 @@ def plain_copy(value):
             and not any(c in "{}_" or (unicodedata.category(c).startswith("C") and c not in "\u200c\u200d") for c in value))
 
 
-def xml_signature(path, source):
+def xml_signature(path, source, *, preserve_display_copy=False):
     # Compare namespace bindings, processing instructions, attributes and text.
     # Do not interpret markup extensions or execute XML input.
     if "<!DOCTYPE" in source.upper():
@@ -173,7 +202,7 @@ def xml_signature(path, source):
     presentation = "{http://schemas.microsoft.com/winfx/2006/xaml/presentation}"
     name_attr = "{http://schemas.microsoft.com/winfx/2006/xaml}Name"
     space = "{http://www.w3.org/XML/1998/namespace}space"
-    display = path in {"src/ClipPlus/PopupWindow.xaml", "src/ClipPlus/FloatingIconWindow.xaml"}
+    display = not preserve_display_copy and path in {"src/ClipPlus/PopupWindow.xaml", "src/ClipPlus/FloatingIconWindow.xaml"}
 
     def visit(node, preserve=False):
         # Never erase text/whitespace in mixed inline content or xml:space.
@@ -214,7 +243,7 @@ def python_signature(source):
     return result
 
 
-def equivalent_sources(pairs):
+def equivalent_sources(pairs, *, preserve_display_copy=False):
     """Return only existing regular files proven to be comments/copy-only."""
     same = set()
     parsed = []
@@ -224,7 +253,8 @@ def equivalent_sources(pairs):
             continue  # validation logic itself is checked conservatively
         try:
             if path.endswith((".xaml", ".csproj", ".props", ".xml", ".manifest", ".svg")):
-                if xml_signature(path, before) == xml_signature(path, after):
+                if (xml_signature(path, before, preserve_display_copy=preserve_display_copy) ==
+                        xml_signature(path, after, preserve_display_copy=preserve_display_copy)):
                     same.add(path)
             elif path.endswith(".py"):
                 if python_signature(before) == python_signature(after):
@@ -235,9 +265,10 @@ def equivalent_sources(pairs):
             print(f"Content comparison unavailable for {path}: {error}", file=sys.stderr)
     if parsed:
         try:
-            output = subprocess.check_output(
-                ["pwsh", "-NoLogo", "-NoProfile", "-File", str(Path(__file__).resolve().with_name("ci-content.ps1"))],
-                input=json.dumps(parsed).encode("utf-8"), timeout=45)
+            command = ["pwsh", "-NoLogo", "-NoProfile", "-File", str(Path(__file__).resolve().with_name("ci-content.ps1"))]
+            if preserve_display_copy:
+                command.append("-PreserveDisplayCopy")
+            output = subprocess.check_output(command, input=json.dumps(parsed).encode("utf-8"), timeout=45)
             proven = json.loads(output)
             if not isinstance(proven, list) or any(path not in {p["path"] for p in parsed} for path in proven):
                 raise ValueError("unexpected content comparison result")
@@ -247,14 +278,14 @@ def equivalent_sources(pairs):
     return same
 
 
-def effective_changes(left="HEAD^1", right="HEAD"):
+def effective_changes(left="HEAD^1", right="HEAD", *, preserve_display_copy=False):
     # Raw mode/blob identities prevent treating an executable-bit change,
     # symlink, deletion, addition, or rename as a display/comment edit.
     records = git("diff", "--raw", "--no-abbrev", "--no-renames", "-z", left, right).split(b"\0")
     paths, pairs = [], []
     for header, raw_path in zip(records[0:-1:2], records[1:-1:2]):
         path = os.fsdecode(raw_path)
-        if not checks_for(path):
+        if not input_checks(path):
             continue
         paths.append(path)
         old_mode, new_mode, old, new, status = header.decode("ascii").lstrip(":").split()
@@ -269,7 +300,7 @@ def effective_changes(left="HEAD^1", right="HEAD"):
             pairs.append(dict(path=path, before=before.decode("utf-8-sig"), after=after.decode("utf-8-sig")))
         except UnicodeDecodeError:
             pass
-    same = equivalent_sources(pairs)
+    same = equivalent_sources(pairs, preserve_display_copy=preserve_display_copy)
     return [path for path in paths if path not in same], sorted(same)
 
 
@@ -307,15 +338,25 @@ def passed_checks(jobs):
 
 
 def invalidated_checks(paths, nonfunctional=()):
-    impacted = requested_checks(paths, nonfunctional=nonfunctional)
-    # Installer candidate exercises the packaged runtime; packaging can
-    # invalidate prior installed behavior. Rolling upgrade inputs include
-    # the installer and persistent schema. Do not reuse such evidence blindly.
-    if impacted & {"installer", "package"}:
-        impacted.update({"installer", "runtime", "package", "upgrades"})
-    elif "runtime" in impacted:
-        impacted.update({"installer", "package"})
+    impacted = set().union(*(input_checks(path, evidence=True) for path in paths))
+    if "src/ClipPlus/Assets/ClipPlusIcon.xaml" in nonfunctional:
+        impacted.add("icon")
     return impacted
+
+
+def unaffected_checks(previous, current, requested):
+    """Only an already requested benchmark needs stricter copy equivalence."""
+    delta, cosmetic = effective_changes(previous, current)
+    affected = invalidated_checks(delta, cosmetic)
+    if ("benchmark" in requested - affected
+            and any("benchmark" in input_checks(path, evidence=True) for path in cosmetic)):
+        # A changed label can affect WPF measurement (text/layout), even
+        # though it requires no functional test. Ordinary comments remain
+        # equivalent. Only do this extra comparison for a reusable benchmark.
+        strict, _ = effective_changes(previous, current, preserve_display_copy=True)
+        if "benchmark" in invalidated_checks(strict):
+            affected.add("benchmark")
+    return requested - affected
 
 
 def ancestor(base, head):
@@ -437,8 +478,7 @@ def reuse_evidence(selected):
             # Compare the actually tested tree, not the most recent commit's
             # message or file list. Every non-equivalent input invalidates
             # its direct and shared consumers.
-            delta, cosmetic = effective_changes(previous, "HEAD")
-            unaffected = selected - reused.keys() - invalidated_checks(delta, cosmetic)
+            unaffected = unaffected_checks(previous, "HEAD", selected - reused.keys())
             if not unaffected:
                 continue
             jobs = api(f"repos/{repository}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs",

@@ -288,7 +288,7 @@ class EvidenceTests(unittest.TestCase):
     def test_impact_and_release_gate(self):
         self.assertEqual(ci.invalidated_checks(["tests/ClipPlus.Tests/StoreTests.cs"]), {"core"})
         self.assertEqual(ci.invalidated_checks(["src/ClipPlus/PopupWindow.xaml"]),
-                         {"ui", "runtime", "installer", "package"})
+                         {"ui", "runtime", "installer", "package", "benchmark", "upgrades"})
         self.assertIn("upgrades", ci.invalidated_checks(["src/ClipPlus.Core/Preferences.cs"]))
         self.assertNotIn("core", ci.requested_checks(["src/ClipPlus/ClipPlus.csproj"]))
         self.assertEqual(ci.plan([".github/workflows/ci.yml"], reused=ci.RELEASE | {"benchmark","routing"}),
@@ -299,6 +299,154 @@ class EvidenceTests(unittest.TestCase):
         generated = ["src/ClipPlus/Assets/ClipPlusIcon.xaml"]
         self.assertEqual({k for k,v in ci.plan(nonfunctional=generated).items() if v}, {"icon"})
         self.assertEqual(ci.invalidated_checks([], generated), {"icon"})
+
+    def test_benchmark_reuse_tracks_measured_inputs_not_normal_selection(self):
+        benchmark = "tests/ClipPlus.WindowsSmoke/Program.Benchmark.cs"
+        measured = (
+            "src/ClipPlus.Core/ClipPayload.cs", "src/ClipPlus.Core/ClipStore.cs",
+            "src/ClipPlus.Core/Preferences.cs", "src/ClipPlus.Core/SqlitePlatform.cs",
+            "src/ClipPlus.Core/ClipPlus.Core.csproj", "src/ClipPlus/ClipPlus.csproj",
+            "src/ClipPlus/PopupWindow.xaml", "src/ClipPlus/PopupWindow.xaml.cs",
+            "src/ClipPlus/PopupWindow.Quick.cs", "src/ClipPlus/PopupWindow.Categories.cs",
+            "src/ClipPlus/PopupWindow.Floating.cs", "src/ClipPlus/FloatingIconWindow.xaml",
+            "src/ClipPlus/HistoryList.cs", "src/ClipPlus/OutsideClickMonitor.cs",
+            "src/ClipPlus/Native.cs", "src/ClipPlus/ImagePreview.cs",
+            "src/ClipPlus/App.xaml", "src/ClipPlus/Assets/ClipPlusIcon.xaml",
+            "Directory.Build.props", "tests/ClipPlus.WindowsSmoke/InstalledFlow.cs",
+            "tests/ClipPlus.WindowsSmoke/Program.cs",
+        )
+        for path in measured:
+            with self.subTest(path=path):
+                prior = {"benchmark", "core"}
+                selected = ci.requested_checks([benchmark, path])
+                with patch.object(ci, "effective_changes", return_value=([path], [])):
+                    reusable = prior & ci.unaffected_checks("previous", "current", selected)
+                self.assertNotIn("benchmark", reusable)
+                self.assertTrue(ci.plan([benchmark, path], reused=reusable)["benchmark"])
+                # Shared harness edits request their own benchmark; ordinary
+                # product/build inputs do not acquire that obligation.
+                if not path.startswith("tests/"):
+                    self.assertFalse(ci.plan([path])["benchmark"])
+        for path in ("README.md", "tests/ClipPlus.Tests/StoreTests.cs",
+                     "tests/ClipPlus.WindowsSmoke/Program.UI.cs",
+                     "tests/ClipPlus.WindowsSmoke/Program.Clipboard.cs",
+                     "scripts/Install.ps1", "tests/Get-UpgradeFixtures.ps1"):
+            with self.subTest(unrelated=path):
+                selected = ci.requested_checks([benchmark, path])
+                with patch.object(ci, "effective_changes", return_value=([path], [])):
+                    reusable = {"benchmark"} & ci.unaffected_checks("previous", "current", selected)
+                self.assertEqual(reusable, {"benchmark"})
+                self.assertFalse(ci.plan([benchmark, path], reused=reusable)["benchmark"])
+
+    def test_upgrade_reuse_tracks_runtime_startup_and_profile_inputs(self):
+        upgrade = "tests/Get-UpgradeFixtures.ps1"
+        startup = (
+            "src/ClipPlus/WindowsClipboard.cs", "src/ClipPlus/WindowsClipboard.Preservation.cs",
+            "src/ClipPlus/ShortcutManager.cs", "src/ClipPlus/PopupWindow.xaml",
+            "src/ClipPlus/PopupWindow.xaml.cs", "src/ClipPlus/FloatingIconWindow.xaml.cs",
+            "src/ClipPlus/App.xaml", "src/ClipPlus/App.xaml.cs",
+            "src/ClipPlus/Native.cs", "src/ClipPlus/StartupTask.cs",
+            "src/ClipPlus/StateDirectory.cs", "src/ClipPlus.Core/ClipStore.cs",
+            "src/ClipPlus.Core/Preferences.cs", "scripts/Setup.Common.ps1",
+        )
+        for path in startup:
+            with self.subTest(path=path):
+                selected = ci.requested_checks([upgrade, path, "tests/ClipPlus.WindowsSmoke/Program.Notices.cs"])
+                # Prior upgrade and notice evidence: retain unrelated notice
+                # evidence unless this input really affects it.
+                with patch.object(ci, "effective_changes", return_value=([path], [])):
+                    reusable = {"upgrades", "notices"} & ci.unaffected_checks("previous", "current", selected)
+                self.assertNotIn("upgrades", reusable)
+                self.assertEqual("notices" in reusable, "notices" not in ci.input_checks(path, evidence=True))
+                self.assertIn("releases", ci.plan([upgrade, path], reused=reusable)["lifecycle"])
+        for path in ("src/ClipPlus/WindowsClipboard.cs", "src/ClipPlus/ShortcutManager.cs",
+                     "src/ClipPlus/PopupWindow.xaml", "src/ClipPlus/WindowsClipboard.Preservation.cs"):
+            self.assertEqual(ci.plan([path])["lifecycle"], ["runtime"])
+        for path in ("README.md", "tests/ClipPlus.Tests/StoreTests.cs",
+                     "tests/ClipPlus.WindowsSmoke/Program.Clipboard.cs",
+                     "tests/ClipPlus.WindowsSmoke/Program.UI.cs",
+                     "tests/ClipPlus.WindowsSmoke/InstalledFlow.Quick.cs",
+                     "tests/ClipPlus.WindowsSmoke/InstalledFlow.Preservation.cs"):
+            with self.subTest(unrelated=path):
+                selected = ci.requested_checks([upgrade, path])
+                with patch.object(ci, "effective_changes", return_value=([path], [])):
+                    reusable = {"upgrades"} & ci.unaffected_checks("previous", "current", selected)
+                self.assertEqual(reusable, {"upgrades"})
+                self.assertNotIn("releases", ci.plan([upgrade, path], reused=reusable)["lifecycle"])
+
+    def test_benchmark_copy_changes_are_stricter_than_functional_reuse(self):
+        # Real Git changes and the production parsers, with both an existing
+        # benchmark and upgrade obligation. No product code is executed.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            def git(*args):
+                return subprocess.check_output(["git", "-c", "user.name=Fixture",
+                    "-c", "user.email=test@example.invalid", *args], cwd=path)
+            git("init", "-q", "-b", "main")
+            ui = path / "src/ClipPlus"
+            ui.mkdir(parents=True)
+            xaml = ui / "PopupWindow.xaml"
+            cs = ui / "PopupWindow.Quick.cs"
+            xaml.write_text(ContentTests.XAML)
+            source = 'class A { void M() { SearchPlaceholder.Text = "Find"; } }\n'
+            cs.write_text(source)
+            git("add", ".")
+            git("commit", "-qm", "previous successful evidence")
+            previous = git("rev-parse", "HEAD").decode().strip()
+            cwd = Path.cwd()
+            try:
+                os.chdir(path)
+                requested = {"benchmark", "upgrades", "core", "ui"}
+                xaml.write_text(ContentTests.XAML.replace("<Window.Resources>", "<Window.Resources><!-- note -->"))
+                cs.write_text("// comment only\n" + source)
+                git("commit", "-qam", "comments")
+                self.assertEqual(ci.unaffected_checks(previous, "HEAD", requested), requested)
+                xaml.write_text(xaml.read_text().replace('Content="Clear"', 'Content="Clear recent history"'))
+                git("commit", "-qam", "display copy")
+                self.assertEqual(ci.effective_changes(previous, "HEAD")[0], [])
+                self.assertEqual(ci.unaffected_checks(previous, "HEAD", requested), requested - {"benchmark"})
+                self.assertEqual(ci.unaffected_checks(previous, "HEAD", requested - {"benchmark"}), requested - {"benchmark"})
+                xaml.write_text(ContentTests.XAML)
+                cs.write_text(source.replace('"Find"', '"Find pinned items"'))
+                git("commit", "-qam", "C# display copy")
+                self.assertEqual(ci.effective_changes(previous, "HEAD")[0], [])
+                self.assertEqual(ci.unaffected_checks(previous, "HEAD", requested), requested - {"benchmark"})
+                cs.write_text(source)
+                xaml.write_text(ContentTests.XAML.replace('Height="34"', 'Height="35"'))
+                git("commit", "-qam", "measured layout change")
+                self.assertEqual(ci.unaffected_checks(previous, "HEAD", requested), {"core"})
+            finally:
+                os.chdir(cwd)
+
+    def test_upgrade_snapshot_reuse_rejects_changed_release_or_asset(self):
+        # Exercise the same manifest-only comparison used by CI. These are
+        # synthetic IDs/hashes, not real release fixtures.
+        fixture = dict(Version="v1.2.3", ReleaseId=12, SetupHash="a"*64,
+                       ExeHash="b"*64, SetupChecksumHash="c"*64, ExeChecksumHash="d"*64)
+        current = [fixture, dict(fixture, Version="v1.2.2", ReleaseId=11),
+                   dict(fixture, Version="v1.2.1", ReleaseId=10)]
+        def check(previous):
+            def command(args, **kwargs):
+                if args[0] == "pwsh":
+                    target = Path(args[args.index("-FixtureDirectory") + 1])
+                    manifest = current
+                else:
+                    target = Path(args[args.index("-D") + 1])
+                    manifest = previous
+                target.mkdir(parents=True)
+                if manifest is not None:
+                    (target / "fixtures.json").write_text(json.dumps(manifest))
+                return subprocess.CompletedProcess(args, 0)
+            with patch.object(ci.subprocess, "run", side_effect=command):
+                return ci.matching_upgrades(123, "owner/repo", [None])
+        self.assertTrue(check(current))
+        self.assertFalse(check(current[1:]))
+        self.assertFalse(check([dict(fixture, Version="v1.2.4", ReleaseId=13), *current[:2]]))
+        for field in ("ReleaseId", "SetupHash", "ExeHash", "SetupChecksumHash", "ExeChecksumHash"):
+            with self.subTest(field=field):
+                value = 99 if field == "ReleaseId" else "e"*64
+                self.assertFalse(check([dict(fixture, **{field: value}), *current[1:]]))
+        self.assertFalse(check(None))
 
     def test_prior_identity_is_bound_to_pr_base_and_repository(self):
         pr = {"number": 8}

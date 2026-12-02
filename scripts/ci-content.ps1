@@ -1,5 +1,6 @@
 # Compare source using parsers already available on GitHub-hosted PowerShell.
 # Never execute the input or treat an unrecognized construct as nonfunctional.
+param([switch]$PreserveDisplayCopy)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
@@ -28,7 +29,8 @@ function CSharp-Signature([string]$Source, [string]$Path, [bool]$Framework) {
     foreach ($token in $root.DescendantTokens()) {
         foreach ($trivia in $token.LeadingTrivia) { Add-CSharpTrivia $signature $trivia $otherDirective }
         $value = $token.Text
-        if ($token.RawKind -eq [int][Microsoft.CodeAnalysis.CSharp.SyntaxKind]::StringLiteralToken -and
+        if (-not $PreserveDisplayCopy -and
+            $token.RawKind -eq [int][Microsoft.CodeAnalysis.CSharp.SyntaxKind]::StringLiteralToken -and
             $Path -cin @('src/ClipPlus/PopupWindow.Quick.cs','src/ClipPlus/PopupWindow.xaml.cs') -and
             (Is-PlainCopy $token.ValueText)) {
             # Only literal leaves of these display-only assignments. Never
