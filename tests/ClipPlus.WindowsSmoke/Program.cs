@@ -383,9 +383,15 @@ internal static partial class Program
             Check(!string.IsNullOrWhiteSpace(expected) && notices.Contains(expected),
                 "complete readable embedded notice: " + name);
         }
-        Check(notices.Contains("ClipPlus first-party license (MPL-2.0)") &&
+        // Preserve attribution and license-body coverage, without pinning a
+        // dependency version that is already validated against the inventory.
+        Check(notices.Contains("Apache License") && notices.Contains("Simon Cropp") &&
+              notices.Contains("Microsoft Open Technologies, Inc.") &&
+              notices.Contains("Inno Setup License") &&
+              notices.Contains("Mozilla Public License Version 2.0") &&
+              notices.Contains("ClipPlus first-party license (MPL-2.0)") &&
               notices.Contains("https://github.com/AChWorks/clipplus/releases"),
-            "readable project license and corresponding source location");
+            "readable project license, third-party attributions and corresponding source location");
     }
 
     // Change only the disposable hosted CI account's appearance preference,

@@ -26,9 +26,12 @@ try {
     $noticeDir = Join-Path $root 'docs/licenses'
     $inventory = Get-Content -LiteralPath (Join-Path $noticeDir 'dependencies.json') -Raw | ConvertFrom-Json
     $index = Get-Content -LiteralPath (Join-Path $noticeDir 'index.txt')
-    foreach ($entry in $inventory) {
-        $line = "$($entry.package) $($entry.version) | $($entry.assembly) | $($entry.license)"
-        if ($index -cnotcontains $line) { throw "Notice index is out of date: $line" }
+    $expectedIndex = @($inventory | ForEach-Object {
+        "$($_.package) $($_.version) | $($_.assembly) | $($_.license)"
+    })
+    $actualIndex = @($index | Where-Object { $_ -match '^[^|]+ \| [^|]+ \| [^|]+$' })
+    if (@(Compare-Object $expectedIndex $actualIndex -CaseSensitive).Count -ne 0) {
+        throw 'Notice index differs from the current embedded dependency inventory.'
     }
     $assets = Get-Content -LiteralPath (Join-Path $root 'src/ClipPlus/obj/project.assets.json') -Raw | ConvertFrom-Json -AsHashtable
     foreach ($entry in $inventory) {
