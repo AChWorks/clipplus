@@ -114,7 +114,7 @@ def checks_for(path):
     return set(FULL)
 
 
-def requested_checks(paths=(), mode="pr", performance_base=""):
+def requested_checks(paths=(), mode="pr", performance_base="", nonfunctional=()):
     if mode == "release":
         selected = set(RELEASE)
     elif mode == "performance":
@@ -123,13 +123,15 @@ def requested_checks(paths=(), mode="pr", performance_base=""):
         selected = set().union(*(checks_for(path) for path in paths))
     else:
         raise ValueError(f"Unknown validation mode: {mode}")
+    if mode == "pr" and "src/ClipPlus/Assets/ClipPlusIcon.xaml" in nonfunctional:
+        selected.add("icon")
     if performance_base:
         selected.add("benchmark")
     return selected
 
 
-def plan(paths=(), mode="pr", performance_base="", reused=()):
-    selected = requested_checks(paths, mode, performance_base) - (set(reused) if mode == "pr" else set())
+def plan(paths=(), mode="pr", performance_base="", reused=(), nonfunctional=()):
+    selected = requested_checks(paths, mode, performance_base, nonfunctional) - (set(reused) if mode == "pr" else set())
     lifecycle = []
     if "installer" in selected:
         lifecycle += ["candidate", "fresh-faults"]
@@ -304,8 +306,8 @@ def passed_checks(jobs):
     return result
 
 
-def invalidated_checks(paths):
-    impacted = requested_checks(paths)
+def invalidated_checks(paths, nonfunctional=()):
+    impacted = requested_checks(paths, nonfunctional=nonfunctional)
     # Installer candidate exercises the packaged runtime; packaging can
     # invalidate prior installed behavior. Rolling upgrade inputs include
     # the installer and persistent schema. Do not reuse such evidence blindly.
@@ -398,8 +400,8 @@ def reuse_evidence(selected):
             # Compare the actually tested tree, not the most recent commit's
             # message or file list. Every non-equivalent input invalidates
             # its direct and shared consumers.
-            delta, _ = effective_changes(previous, "HEAD")
-            unaffected = selected - reused.keys() - invalidated_checks(delta)
+            delta, cosmetic = effective_changes(previous, "HEAD")
+            unaffected = selected - reused.keys() - invalidated_checks(delta, cosmetic)
             if not unaffected:
                 continue
             jobs = api(f"repos/{repository}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs",
@@ -423,9 +425,9 @@ def main():
     parser.add_argument("--performance-base", default="")
     args = parser.parse_args()
     paths, nonfunctional = effective_changes() if args.mode == "pr" else ([], [])
-    selected = requested_checks(paths, args.mode, args.performance_base)
+    selected = requested_checks(paths, args.mode, args.performance_base, nonfunctional)
     reused = reuse_evidence(selected) if args.mode == "pr" else {}
-    result = plan(paths, args.mode, args.performance_base, reused)
+    result = plan(paths, args.mode, args.performance_base, reused, nonfunctional)
     evidence = {"paths": paths, "nonfunctional": nonfunctional, "reused": reused, "checks": result}
     print(json.dumps(evidence, indent=2))
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):

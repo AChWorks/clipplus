@@ -56,7 +56,9 @@ function CSharp-Signature([string]$Source, [string]$Path, [bool]$Framework) {
 
 function Add-CSharpTrivia($Signature, $Trivia, [bool]$OtherDirective) {
     $kind = [Microsoft.CodeAnalysis.CSharp.SyntaxKind]$Trivia.RawKind
-    if ($kind -in @('WhitespaceTrivia','EndOfLineTrivia','SingleLineCommentTrivia','MultiLineCommentTrivia')) { return }
+    if ($kind -in @('WhitespaceTrivia','EndOfLineTrivia')) { return }
+    if ($kind -in @('SingleLineCommentTrivia','MultiLineCommentTrivia') -and
+        $Trivia.ToFullString() -notmatch '<auto-?generated\b') { return }
     if ($kind -eq 'DisabledTextTrivia' -and -not $OtherDirective) { return }
     $Signature.Add("trivia:$($Trivia.RawKind):$($Trivia.ToFullString())")
 }
@@ -67,8 +69,9 @@ function PowerShell-Signature([string]$Source) {
     $null = [System.Management.Automation.Language.Parser]::ParseInput($Source, [ref]$tokens, [ref]$errors)
     if ($errors.Count) { throw 'PowerShell syntax diagnostics' }
     $signature = [Collections.Generic.List[string]]::new()
+    $signed = $Source -match '(?m)^# SIG # (?:Begin|End) signature block'
     foreach ($token in $tokens) {
-        if ($token.Kind -eq 'Comment' -and $token.Text -notmatch '^\s*#(?:requires\b|!)') { continue }
+        if ($token.Kind -eq 'Comment' -and -not $signed -and $token.Text -notmatch '^\s*#(?:requires\b|!)') { continue }
         # Blank and standalone comment lines are equivalent; keep command
         # boundaries, continuation tokens, here-strings and #Requires.
         if ($token.Kind -eq 'NewLine' -and ($signature.Count -eq 0 -or $signature[-1] -ceq 'NewLine')) { continue }
