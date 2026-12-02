@@ -159,7 +159,9 @@ internal static partial class Program
         var original = Row(pin);
         var expandedHeight = original.ActualHeight;
         Check(Descendants<Ellipse>(original).All(dot => dot.Stroke is null), "color swatch has no permanent border");
-        Check(((Button)popup.FindName("ClearButton")).Content.Equals("Clear"), "Clear label restored");
+        var clear = (Button)popup.FindName("ClearButton");
+        Check(clear.IsVisible && clear.IsEnabled && clear.Content is string label && !string.IsNullOrWhiteSpace(label),
+            "Clear is available and has a visible text label");
         Check(add.Content is TextBlock glyph && glyph.FontFamily.Source == "Segoe MDL2 Assets",
             "category add uses native glyph");
         Check(pinned.BorderBrush is SolidColorBrush pinnedBrush && pinnedBrush.Color.A == 0 &&

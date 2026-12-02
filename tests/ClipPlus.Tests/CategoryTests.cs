@@ -49,8 +49,7 @@ public sealed class CategoryTests
             Assert.True(original.PreserveClipboardAfterPaste);
             Assert.Null(original.FloatingPosition);
 
-            // Existing v0.2.2 settings already contain independent quick
-            // geometry, but do not yet contain WindowWidth.
+            // Legacy settings with quick geometry but no ordinary width.
             File.WriteAllText(path, """{"WindowHeight":650,"WindowPosition":{"X":-400,"Y":50},"QuickPanel":{"Width":225,"Height":390,"Position":{"X":120,"Y":30}},"CompactView":true,"ActiveView":7}""");
             var previous = Preferences.Load(path);
             Assert.Equal(original.Geometry(false), previous.Geometry(false));
@@ -58,7 +57,7 @@ public sealed class CategoryTests
             Assert.True(previous.CompactView);
             Assert.Equal(7L, previous.ActiveView);
 
-            // The immediately preceding release stores both preferred widths.
+            // Settings with both preferred widths but no floating/preservation fields.
             File.WriteAllText(path, """{"WindowHeight":650,"WindowWidth":310,"WindowPosition":{"X":-400,"Y":50},"QuickPanel":{"Width":225,"Height":390,"Position":{"X":120,"Y":30}},"CompactView":true,"ActiveView":7}""");
             var latest = Preferences.Load(path);
             Assert.Equal(new PopupGeometry(310, 650, new WindowPosition(-400, 50)), latest.Geometry(false));

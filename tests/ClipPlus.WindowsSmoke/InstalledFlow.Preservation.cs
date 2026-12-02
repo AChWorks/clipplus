@@ -36,12 +36,33 @@ internal static partial class InstalledFlow
                     name != "NotifyIconOverflowWindow" && name != "TopLevelWindowForOverflowXamlIsland" &&
                     name != "Windows.UI.Core.CoreWindow" && name != "TrayNotifyWnd") continue;
                 foreach (AutomationElement item in root.FindAll(TreeScope.Descendants, System.Windows.Automation.Condition.TrueCondition))
-                    if (!item.Current.IsOffscreen && !item.Current.BoundingRectangle.IsEmpty && predicate(item))
+                    if (!item.Current.IsOffscreen && !item.Current.BoundingRectangle.IsEmpty && predicate(item) &&
+                        IsShellActionTarget(item))
                         return item;
             }
             catch (ElementNotAvailableException) { }
         }
         return null;
+    }
+
+    private static bool IsShellActionTarget(AutomationElement item)
+    {
+        // The visible tooltip can expose the exact notification name as a
+        // TextBlock, even though its own ControlType is not ToolTip. Select
+        // the actionable icon/chevron, never the text or a tooltip subtree.
+        var info = item.Current;
+        if (info.ControlType == ControlType.Text || info.ControlType == ControlType.ToolTip) return false;
+        var id = info.AutomationId;
+        if (info.ControlType != ControlType.Button && id != "NotifyItemIcon" &&
+            id.IndexOf("OverflowButton", StringComparison.OrdinalIgnoreCase) < 0 &&
+            !item.TryGetCurrentPattern(InvokePattern.Pattern, out _)) return false;
+        for (var node = item; node is not null; node = TreeWalker.RawViewWalker.GetParent(node))
+        {
+            var current = node.Current;
+            if (current.ControlType == ControlType.ToolTip ||
+                current.ClassName.IndexOf("ToolTip", StringComparison.OrdinalIgnoreCase) >= 0) return false;
+        }
+        return true;
     }
 
     private static AutomationElement? TrayMenuItem(int processId, string name)
@@ -76,8 +97,8 @@ internal static partial class InstalledFlow
                 !(name.Equals("ClipPlus", StringComparison.OrdinalIgnoreCase) ||
                     name.IndexOf("ClipPlus (", StringComparison.OrdinalIgnoreCase) >= 0)) return false;
             // A taskbar application button is not its notification icon.
-            // Match either the exact shortcut tooltip or the notification subtree.
-            if (name.IndexOf("ClipPlus (", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            // A matching shortcut label alone is not a notification target.
+            if (item.Current.AutomationId == "NotifyItemIcon") return true;
             for (var node = item; node is not null; node = TreeWalker.RawViewWalker.GetParent(node))
             {
                 var identity = node.Current.ClassName + " " + node.Current.AutomationId + " " + node.Current.Name;
@@ -121,7 +142,7 @@ internal static partial class InstalledFlow
             }
         }
         var rect = icon!.Current.BoundingRectangle;
-        Console.WriteLine($"TRAY selected class={icon.Current.ClassName}, name={icon.Current.Name}, id={icon.Current.AutomationId}, bounds={rect}");
+        Console.WriteLine($"TRAY selected class={icon.Current.ClassName}, type={icon.Current.ControlType.ProgrammaticName}, name={icon.Current.Name}, id={icon.Current.AutomationId}, bounds={rect}");
         if (!Native.SetCursorPos((int)(rect.Left + rect.Width / 2), (int)(rect.Top + rect.Height / 2)))
             throw Native.Error("Point to ClipPlus tray icon");
         Pump(TimeSpan.FromMilliseconds(70));

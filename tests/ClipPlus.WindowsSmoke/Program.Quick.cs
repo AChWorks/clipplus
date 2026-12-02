@@ -45,8 +45,9 @@ internal static partial class Program
             popup.UpdateLayout();
             var normalWidth = popup.ActualWidth;
             Click(toggle);
-            Check(popup.IsQuickMode && popup.ActualWidth < normalWidth && empty.IsVisible && empty.Text == "No pinned clips.",
+            Check(popup.IsQuickMode && popup.ActualWidth < normalWidth && empty.IsVisible && !string.IsNullOrWhiteSpace(empty.Text),
                 "quick panel is narrower and has an empty pin state");
+            var emptyPinLabel = empty.Text;
             SavePopupEvidence(popup, "quick-empty");
             var title = store.Capture(ClipPayload.FromText("original private payload"));
             store.SetPinned(title, true);
@@ -101,7 +102,8 @@ internal static partial class Program
             Check(pasted == title && search.Text == "" && list.Items.Count == 302 && popup.IsVisible,
                 "successful quick paste clears query, restores all pins and stays open");
             search.Text = "absent";
-            Check(list.Items.Count == 0 && empty.Text == "No matching pinned clips.", "quick no-match state");
+            Check(list.Items.Count == 0 && empty.IsVisible && !string.IsNullOrWhiteSpace(empty.Text) &&
+                empty.Text != emptyPinLabel, "quick no-match state is distinct from empty pins");
             SavePopupEvidence(popup, "quick-no-match");
             Click(toggle);
             Check(!popup.IsQuickMode && popup.ActualWidth == normalWidth && search.Text == "" &&

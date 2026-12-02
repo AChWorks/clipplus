@@ -1,7 +1,7 @@
 #Requires -Version 7.0
 [CmdletBinding()]
 param([Parameter(Mandatory)][string]$Repository,
-      [Parameter(Mandatory)][string]$FixtureDirectory)
+      [Parameter(Mandatory)][string]$FixtureDirectory, [switch]$ManifestOnly)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
@@ -41,27 +41,34 @@ $fixtures = @(foreach ($entry in $selected) {
     $tag = $release.tag_name
     $setupHash = PublishedHash $release 'ClipPlus-Setup.exe'
     $exeHash = PublishedHash $release 'ClipPlus.exe'
-    $dir = Join-Path $FixtureDirectory $tag
-    gh release download $tag --repo $Repository --pattern ClipPlus-Setup.exe --pattern ClipPlus-Setup.exe.sha256 --pattern ClipPlus.exe.sha256 --dir $dir | Out-Host
-    if ($LASTEXITCODE -ne 0) { throw "Could not retrieve exact release fixtures: $tag" }
-    foreach ($name in @('ClipPlus-Setup.exe','ClipPlus.exe')) {
-        $expected = if ($name -eq 'ClipPlus-Setup.exe') { $setupHash } else { $exeHash }
-        $checksumFile = Join-Path $dir "$name.sha256"
-        $checksum = ((Get-Content -LiteralPath $checksumFile -Raw).Trim() -split '\s+')[0]
-        if ($checksum -ne $expected -or
-            (Get-FileHash -LiteralPath $checksumFile -Algorithm SHA256).Hash -ne (PublishedHash $release "$name.sha256")) {
-            throw "Published checksum evidence mismatch: $tag/$name"
+    $setupChecksumHash = PublishedHash $release 'ClipPlus-Setup.exe.sha256'
+    $exeChecksumHash = PublishedHash $release 'ClipPlus.exe.sha256'
+    if (-not $ManifestOnly) {
+        $dir = Join-Path $FixtureDirectory $tag
+        gh release download $tag --repo $Repository --pattern ClipPlus-Setup.exe --pattern ClipPlus-Setup.exe.sha256 --pattern ClipPlus.exe.sha256 --dir $dir | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw "Could not retrieve exact release fixtures: $tag" }
+        foreach ($name in @('ClipPlus-Setup.exe','ClipPlus.exe')) {
+            $expected = if ($name -eq 'ClipPlus-Setup.exe') { $setupHash } else { $exeHash }
+            $checksumHash = if ($name -eq 'ClipPlus-Setup.exe') { $setupChecksumHash } else { $exeChecksumHash }
+            $checksumFile = Join-Path $dir "$name.sha256"
+            $checksum = ((Get-Content -LiteralPath $checksumFile -Raw).Trim() -split '\s+')[0]
+            if ($checksum -ne $expected -or
+                (Get-FileHash -LiteralPath $checksumFile -Algorithm SHA256).Hash -ne $checksumHash) {
+                throw "Published checksum evidence mismatch: $tag/$name"
+            }
         }
+        if ((Get-FileHash -LiteralPath (Join-Path $dir 'ClipPlus-Setup.exe') -Algorithm SHA256).Hash -ne $setupHash) {
+            throw "Released installer checksum mismatch: $tag"
+        }
+        Write-Host "Selected verified stable predecessor $tag (release $($release.id))."
     }
-    if ((Get-FileHash -LiteralPath (Join-Path $dir 'ClipPlus-Setup.exe') -Algorithm SHA256).Hash -ne $setupHash) {
-        throw "Released installer checksum mismatch: $tag"
-    }
-    Write-Host "Selected verified stable predecessor $tag (release $($release.id))."
     [pscustomobject]@{
         Version = $tag
         ReleaseId = $release.id
         SetupHash = $setupHash
         ExeHash = $exeHash
+        SetupChecksumHash = $setupChecksumHash
+        ExeChecksumHash = $exeChecksumHash
     }
 })
 ConvertTo-Json -InputObject @($fixtures) -Depth 4 | Set-Content -LiteralPath (Join-Path $FixtureDirectory 'fixtures.json') -Encoding utf8NoBOM
