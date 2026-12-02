@@ -485,3 +485,5 @@ internal static partial class Program
         public void Clone(out IEnumFORMATETC copy) => copy = new FormatEnumerator(values, _position);
     }
 }
+
+// Temporary CI native routing verification only; not for integration.
