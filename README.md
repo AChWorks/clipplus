@@ -82,3 +82,5 @@ ClipPlus is developed by AChWorks and licensed under [MPL-2.0](LICENSE). Corresp
 - [Report an issue](https://github.com/AChWorks/clipplus/issues)
 
 <!-- Temporary CI documentation trigger probe. Never integrate. -->
+
+<!-- Temporary follow-up evidence probe; not for integration. -->
