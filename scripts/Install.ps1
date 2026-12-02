@@ -1,3 +1,4 @@
+# Disposable CI comment probe; not for integration.
 #Requires -Version 5.1
 #Requires -RunAsAdministrator
 [CmdletBinding()]

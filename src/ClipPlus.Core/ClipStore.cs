@@ -1,3 +1,4 @@
+// Disposable CI comment probe; not for integration.
 using Microsoft.Data.Sqlite;
 
 namespace ClipPlus.Core;

@@ -57,7 +57,7 @@ public partial class PopupWindow
         QuickModeButton.Content = Glyph(quick ? "\uE77A" : "\uE840", quick);
         QuickModeButton.ToolTip = label;
         AutomationProperties.SetName(QuickModeButton, label);
-        SearchPlaceholder.Text = quick ? "Search pins..." : "Search clipboard...";
+        SearchPlaceholder.Text = quick ? "Find pinned clips..." : "Search clipboard...";
         AutomationProperties.SetName(SearchBox, quick ? "Search pinned clips" : "Search clipboard");
         AutomationProperties.SetName(ClipList, quick ? "Pinned quick-paste clips" : "Clipboard history");
         Native.SetNoActivate(Handle, quick);

@@ -268,7 +268,7 @@
                                Foreground="{DynamicResource MutedBrush}"/>
                 </Button>
                 <Button x:Name="ClearButton" DockPanel.Dock="Right" ToolTip="Clear all recent items, including categorized items; keep pinned items"
-                        AutomationProperties.Name="Clear recent items" Content="Clear"/>
+                        AutomationProperties.Name="Clear recent items" Content="Clear recent"/>
                 <Border x:Name="DragHeader" Background="Transparent" Cursor="SizeAll" ToolTip="Drag to move"
                         AutomationProperties.Name="Move clipboard window">
                     <Grid VerticalAlignment="Center">
