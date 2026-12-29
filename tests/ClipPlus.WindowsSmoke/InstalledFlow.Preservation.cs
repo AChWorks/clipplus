@@ -2,6 +2,7 @@ using System.IO;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Interop;
 using ClipPlus;
 using ClipPlus.Core;
 using Microsoft.Data.Sqlite;
@@ -189,6 +190,50 @@ internal static partial class InstalledFlow
             $"actual tray click persisted preservation={enabled}");
     }
 
+    private static void VerifyDeferredPaste(nint popup, nint hwnd, TextBox editor, Shortcut shortcut,
+        string selection, string previous)
+    {
+        // Drive the installed process, including its actual retry loop. This
+        // custom format is never read by ordinary ClipPlus history capture.
+        var window = HwndSource.FromHwnd(hwnd)!;
+        var format = Native.RegisterClipboardFormat("ClipPlus installed delayed fixture");
+        var requests = 0;
+        var hook = new HwndSourceHook((nint handle, int message, nint wParam, nint lParam, ref bool handled) =>
+        {
+            if (message == Native.WmRenderFormat && (uint)wParam == format)
+            {
+                handled = true;
+                if (++requests == 2)
+                {
+                    var data = Native.GlobalAlloc(0x42, 8);
+                    if (data != 0 && Native.SetClipboardData(format, data) == 0) Native.GlobalFree(data);
+                }
+            }
+            return IntPtr.Zero;
+        });
+        window.AddHook(hook);
+        try
+        {
+            editor.Clear();
+            SendShortcut(shortcut);
+            Wait(() => Native.GetForegroundWindow() == popup, "history opened for deferred paste");
+            SetValue(QuickRequire(popup, "Search clipboard"), "Synthetic E2E title");
+            Wait(() => Native.OpenClipboard(hwnd), "open original for delayed format");
+            try { Native.SetClipboardData(format, 0); }
+            finally { Native.CloseClipboard(); }
+            if (requests != 0 || !Native.IsClipboardFormatAvailable(format))
+                throw new InvalidOperationException("Delayed fixture was not pending before Enter.");
+            SendKeys(KeyInput(0x0D), KeyInput(0x0D, true));
+            Wait(() => Native.GetForegroundWindow() == hwnd && editor.Text == selection,
+                "installed paste recovered automatically after a deferred read");
+            WaitForNativeClipboard(hwnd, previous);
+            if (requests != 2 || editor.Text != selection || !Native.IsClipboardFormatAvailable(format))
+                throw new InvalidOperationException("Unexpected render count, duplicate paste or lost delayed format.");
+            Console.WriteLine("PASS: one Enter, two source requests, one paste and original formats restored");
+        }
+        finally { window.RemoveHook(hook); }
+    }
+
     private static void VerifyPreservationPreference(nint popup, Window target, TextBox editor, string database,
         string settings, string original, Shortcut shortcut)
     {
@@ -214,6 +259,7 @@ internal static partial class InstalledFlow
         QuickFocus(target, editor);
         clipboard.Restore(ClipPayload.FromText(latest));
         WaitForNativeClipboard(hwnd, latest);
+        VerifyDeferredPaste(popup, hwnd, editor, shortcut, original, latest);
         editor.Clear();
         PointerClick(OpenTrayMenu(popup, "Open clipboard"));
         Wait(() => Native.GetForegroundWindow() == popup, "tray opens ordinary popup with no validated target");
