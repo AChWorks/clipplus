@@ -139,6 +139,17 @@ internal static partial class Program
                     finally { Native.CloseClipboard(); }
                 });
                 Check(Native.IsClipboardFormatAvailable(delayed), "deferred format advertised");
+                var reachedPublish = false;
+                Check(!clipboard.TryBeginPreservedPaste(selected, targetProcess, () => reachedPublish = true,
+                    0, Native.GetTickCount64()) && !reachedPublish && !clipboard.PreservationPending &&
+                    requests == 1 && Native.GetClipboardOwner() == source && ReadText(source) == rich.Text,
+                    "incomplete snapshot released without publication or owner change");
+                // The next attempt has a complete snapshot, but the target
+                // has changed. It still must not publish the selected clip.
+                Check(!clipboard.TryBeginPreservedPaste(selected, targetProcess, () => false, 1,
+                    Native.GetTickCount64()) && !clipboard.PreservationPending &&
+                    Native.GetClipboardOwner() == source && ReadText(source) == rich.Text,
+                    "focus loss during delayed retry leaves the source intact");
                 Begin();
                 Check(requests == 2 && memory == 0, "source recovered on second render request");
                 clipboard.MarkPasteSent();
@@ -165,8 +176,18 @@ internal static partial class Program
             }
             finally { Native.CloseClipboard(); }
             var unavailableOwner = Native.GetClipboardOwner();
-            try { Begin(); throw new InvalidOperationException("Failed explicit format was silently dropped."); }
-            catch (ClipboardPreservationException) { }
+            try
+            {
+                clipboard.TryBeginPreservedPaste(selected, targetProcess, () => true,
+                    WindowsClipboard.PasteRetries, Native.GetTickCount64());
+                throw new InvalidOperationException("Failed explicit format was silently dropped or retried indefinitely.");
+            }
+            catch (ClipboardPreservationException ex)
+            {
+                Check(ex.Reason == PreservationFailure.NativeRead && ex.Format == 1 &&
+                    ex.Diagnostic.StartsWith("reason=NativeRead format=1 native=0x", StringComparison.Ordinal),
+                    "persistent read failure reports only category, format and native code");
+            }
             Check(!clipboard.PreservationPending && Native.GetClipboardOwner() == unavailableOwner &&
                 ReadText(source) == "explicit Unicode original", "unavailable alternate representation leaves original intact");
 
@@ -235,8 +256,16 @@ internal static partial class Program
             Retry(() => sender.Restore(ClipPayload.FromText("cut fixture")));
             Retry(() => AddNativeFormat(source, Native.RegisterClipboardFormat("Preferred DropEffect"), BitConverter.GetBytes(2)));
             var sequence = clipboard.Sequence;
-            try { Begin(); throw new InvalidOperationException("Cut should not be replaced."); }
-            catch (ClipboardPreservationException) { }
+            try
+            {
+                clipboard.TryBeginPreservedPaste(selected, targetProcess, () => true, 0, Native.GetTickCount64());
+                throw new InvalidOperationException("Cut should not be replaced or retried.");
+            }
+            catch (ClipboardPreservationException ex)
+            {
+                Check(!ex.Retryable && ex.Reason == PreservationFailure.Cut &&
+                    ex.Format == Native.RegisterClipboardFormat("Preferred DropEffect"), "Cut is terminal and identified");
+            }
             Check(!clipboard.PreservationPending && clipboard.Sequence == sequence &&
                 ReadText(source) == "cut fixture", "live cut is rejected without replacing original");
 
@@ -307,10 +336,11 @@ internal static partial class Program
 
         void Begin(ClipPayload? choice = null) => Retry(() =>
         {
+            var started = Native.GetTickCount64();
             for (var attempt = 0; ; attempt++)
             {
-                if (clipboard.BeginPreservedPaste(choice ?? selected, targetProcess, () => true)) break;
-                if (attempt >= 5) throw new InvalidOperationException("Preservation snapshot did not stabilize.");
+                if (clipboard.TryBeginPreservedPaste(choice ?? selected, targetProcess, () => true, attempt, started)) break;
+                if (attempt >= WindowsClipboard.PasteRetries) throw new InvalidOperationException("Preservation snapshot did not stabilize.");
             }
             Check(true, "native preserved-paste transaction prepared");
         });

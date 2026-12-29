@@ -57,7 +57,7 @@ The quick-paste panel lists only actual global pins, including untitled pins as 
 
 Clipboard history is stored in local SQLite; preferences use JSON. Normal and elevated histories are deliberately separate. If pins appear missing after an update, check the running privilege and configured startup privilege in the tray. Exit the running copy and launch with the intended mode. Setup warns about a detected profile mismatch before updating; it never automatically merges, copies, overwrites or deletes either history. History is not application-encrypted and should not be treated as a password vault or encrypted backup. ClipPlus honors clipboard exclusion markers and keeps clipboard payloads out of diagnostics. No account, network service, telemetry or cloud synchronization is required. Exit from the tray to stop capture.
 
-For troubleshooting, inspect `diagnostics.log` in the active mode's data directory. When reporting an issue, include the version, Windows build, execution mode, reproduction steps and relevant diagnostics without sharing actual clipboard content or credentials.
+For troubleshooting, inspect `diagnostics.log` in the active mode's data directory. For clipboard preservation failures, look for the reason, numeric format ID and native error code when available. Registered format IDs can vary between Windows sessions. When reporting an issue, include the version, Windows build, execution mode, reproduction steps and relevant diagnostics without sharing actual clipboard content or credentials.
 
 ## Build and test
 
