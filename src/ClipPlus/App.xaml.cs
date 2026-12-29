@@ -464,6 +464,7 @@ public partial class App : Application
                 }
             }
 
+            var started = Native.GetTickCount64();
             for (var attempt = 0; ; attempt++)
             {
                 if (target is not null && !target.IsForeground)
@@ -478,17 +479,17 @@ public partial class App : Application
                         _clipboard.Restore(payload);
                         break;
                     }
-                    if (_clipboard.BeginPreservedPaste(payload, target!, () =>
-                        target!.IsForeground && !Native.ModifiersDown && !Native.Down(0x0D))) break;
-                    if (attempt >= 5)
+                    if (_clipboard.TryBeginPreservedPaste(payload, target!.Process, () =>
+                        target!.IsForeground && !Native.ModifiersDown && !Native.Down(0x0D), attempt, started)) break;
+                    if (attempt >= WindowsClipboard.PasteRetries)
                     {
                         Report("Paste canceled because the clipboard or active application changed.");
                         return false;
                     }
                 }
-                catch (Win32Exception ex) when (WindowsClipboard.IsBusy(ex) && attempt < 5 &&
+                catch (Win32Exception ex) when (WindowsClipboard.IsBusy(ex) && attempt < WindowsClipboard.PasteRetries &&
                     !_clipboard.PreservationPending) { }
-                await Task.Delay(40);
+                await Task.Delay(WindowsClipboard.PasteRetryDelayMs);
             }
             if (target is null)
             {
@@ -639,6 +640,7 @@ public partial class App : Application
                 File.Move(path, previous);
             }
             var code = error is Win32Exception native ? $" win32={native.NativeErrorCode}" : "";
+            if (error is ClipboardPreservationException failure) code = " " + failure.Diagnostic;
             File.AppendAllText(path, $"{DateTimeOffset.UtcNow:O} {stage}: {error.GetType().Name} hr=0x{error.HResult:X8}{code}{Environment.NewLine}");
         }
         catch { /* Logging failure must not replace the original error. */ }

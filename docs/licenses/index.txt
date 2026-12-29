@@ -14,22 +14,24 @@ ClipPlus.Core is first-party project code. Windows Framework and winsqlite3
 are supplied by the operating system and are not redistributed.
 
 Costura.Fody 6.2.0 | Costura.dll | MIT
-Microsoft.Bcl.AsyncInterfaces 10.0.15 | Microsoft.Bcl.AsyncInterfaces.dll | MIT
+Microsoft.Bcl.AsyncInterfaces 10.0.16 | Microsoft.Bcl.AsyncInterfaces.dll | MIT
 Microsoft.Data.Sqlite.Core 10.0.15 | Microsoft.Data.Sqlite.dll | MIT
 SQLitePCLRaw.core 2.1.13 | SQLitePCLRaw.core.dll | Apache-2.0
 SQLitePCLRaw.provider.winsqlite3 2.1.11 | SQLitePCLRaw.provider.winsqlite3.dll | Apache-2.0
 System.Buffers 4.6.1 | System.Buffers.dll | MIT
-System.IO.Pipelines 10.0.15 | System.IO.Pipelines.dll | MIT
+System.IO.Pipelines 10.0.16 | System.IO.Pipelines.dll | MIT
 System.Memory 4.6.3 | System.Memory.dll | MIT
 System.Numerics.Vectors 4.6.1 | System.Numerics.Vectors.dll | MIT
 System.Runtime.CompilerServices.Unsafe 6.1.2 | System.Runtime.CompilerServices.Unsafe.dll | MIT
-System.Text.Encodings.Web 10.0.15 | System.Text.Encodings.Web.dll | MIT
-System.Text.Json 10.0.15 | System.Text.Json.dll | MIT
+System.Text.Encodings.Web 10.0.16 | System.Text.Encodings.Web.dll | MIT
+System.Text.Json 10.0.16 | System.Text.Json.dll | MIT
 System.Threading.Tasks.Extensions 4.6.3 | System.Threading.Tasks.Extensions.dll | MIT
 
 Microsoft packages: Copyright (c) Microsoft Corporation. All rights reserved.
 Upstream .NET license: Copyright (c) .NET Foundation and Contributors.
-Sources: https://github.com/dotnet/dotnet (8e0f8ed2312954727f8919d7d1c2f78b483b4ee7)
+Sources: https://github.com/dotnet/dotnet
+Microsoft.Data.Sqlite.Core: 8e0f8ed2312954727f8919d7d1c2f78b483b4ee7
+10.0.16 packages: 70751fcf866e05a69b085a8d9e233b5da81aef80
 https://github.com/dotnet/maintenance-packages
 Maintenance-package source revisions: 6b84308c9ad012f53240d72c1d716d7e42546483,
 f62ca0009b038cab4725a720f386623a969d73ad.

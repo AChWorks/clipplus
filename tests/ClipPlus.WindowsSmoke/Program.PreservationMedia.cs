@@ -219,6 +219,47 @@ internal static partial class Program
             restoredFlat.Stream.SequenceEqual(originalFlat.Stream),
             "restored equivalent OLE allocation, stream length and content agree");
 
+        // Exercise exact descriptor order directly as well as native OLE.
+        // Windows can normalize the descriptors exposed by OleGetClipboard.
+        var both = TYMED.TYMED_HGLOBAL | TYMED.TYMED_ISTREAM;
+        foreach (var order in new[] { new[] { TYMED.TYMED_ISTREAM, TYMED.TYMED_HGLOBAL },
+                                      new[] { TYMED.TYMED_HGLOBAL, TYMED.TYMED_ISTREAM } })
+        {
+            var split = new FixtureDataObject(format, bytes, both, descriptors: order);
+            Check(clipboard.ReadStaticOleFormats(split)[format]!.SequenceEqual(bytes),
+                $"separate equivalent OLE descriptors accepted with {order[0]} first");
+            try
+            {
+                clipboard.ReadStaticOleFormats(new FixtureDataObject(format, bytes, both,
+                    differingStream: true, descriptors: order));
+                throw new InvalidOperationException("Unequal split media accepted.");
+            }
+            catch (ClipboardPreservationException ex)
+            {
+                Check(ex.Reason == PreservationFailure.StreamContent && !ex.Retryable,
+                    "split descriptors still require equivalent bytes");
+            }
+            SetOleClipboard(split);
+            Retry(() => AddNativeFormat(source, format, bytes));
+            Begin();
+            Restore();
+            Check(ReadNative(source, format).SequenceEqual(bytes), "split OLE native data restored");
+            GC.KeepAlive(split);
+        }
+        foreach (var error in new[] { unchecked((int)0x8000000A), unchecked((int)0x8001010A), unchecked((int)0x80040064) })
+        {
+            try
+            {
+                clipboard.ReadStaticOleFormats(new FixtureDataObject(format, bytes, both, getError: error));
+                throw new InvalidOperationException("OLE read failure ignored.");
+            }
+            catch (ClipboardPreservationException ex)
+            {
+                Check(ex.Format == format && ex.Code == error && ex.Retryable == (error != unchecked((int)0x80040064)),
+                    $"OLE read error classified 0x{error:X8}");
+            }
+        }
+
         // Do not flush the unequal source: flushing can normalize its media.
         // Verify the actual live OleGetClipboard result, not only constructor
         // parameters. Four zero bytes in the allocation are NOT proof that
@@ -368,7 +409,8 @@ internal static partial class Program
     // media without deserializing any managed clipboard object.
     [ComVisible(true)]
     private sealed class FixtureDataObject(uint id, byte[] bytes, TYMED media, int index = -1,
-        bool differingStream = false, int? streamLength = null, int? transferPosition = null) : OleDataObject
+        bool differingStream = false, int? streamLength = null, int? transferPosition = null,
+        TYMED[]? descriptors = null, int? getError = null) : OleDataObject
     {
         internal static FORMATETC Format(uint id, TYMED medium, int index = -1) => new()
         {
@@ -381,6 +423,7 @@ internal static partial class Program
 
         public void GetData(ref FORMATETC format, out STGMEDIUM medium)
         {
+            if (getError is int error) throw new COMException("Synthetic OLE read failure", error);
             Marshal.ThrowExceptionForHR(QueryGetData(ref format));
             var global = Native.GlobalAlloc(0x42, (nuint)bytes.Length);
             if (global == 0) throw Native.Error("Allocate OLE fixture");
@@ -419,7 +462,7 @@ internal static partial class Program
             finally { if (global != 0) Native.GlobalFree(global); }
         }
         public IEnumFORMATETC EnumFormatEtc(DATADIR direction) => direction == DATADIR.DATADIR_GET ?
-            new FormatEnumerator(new[] { Format(id, media, index) }) : new FormatEnumerator(Array.Empty<FORMATETC>());
+            new FormatEnumerator((descriptors ?? new[] { media }).Select(m => Format(id, m, index)).ToArray()) : new FormatEnumerator(Array.Empty<FORMATETC>());
         public int GetCanonicalFormatEtc(ref FORMATETC input, out FORMATETC output)
         { output = input; output.ptd = IntPtr.Zero; return 0x00040130; }
         public void GetDataHere(ref FORMATETC format, ref STGMEDIUM medium)
