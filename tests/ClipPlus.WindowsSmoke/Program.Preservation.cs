@@ -111,6 +111,48 @@ internal static partial class Program
             Retry(() => Check(clipboard.RestorePreservedClipboard(), "restore original after actual render failure"));
             Check(ReadText(source) == "render failure original", "render failure recovers original");
 
+            // A delayed source declines the first WM_RENDERFORMAT but can
+            // deliver the same advertised format on the next request.
+            var sourceWindow = HwndSource.FromHwnd(source)!;
+            var requests = 0;
+            var delayed = Native.RegisterClipboardFormat("ClipPlus deferred synthetic data");
+            var memory = Native.GlobalAlloc(0x42, 8);
+            if (memory == 0) throw Native.Error("Allocate delayed fixture");
+            var deferred = new HwndSourceHook((nint hwnd, int message, nint wParam, nint lParam, ref bool handled) =>
+            {
+                if (message == Native.WmRenderFormat && (uint)wParam == delayed)
+                {
+                    handled = true;
+                    Console.WriteLine($"Delayed fixture request {++requests}");
+                    if (requests == 2 && Native.SetClipboardData(delayed, memory) != 0) memory = 0;
+                }
+                return IntPtr.Zero;
+            });
+            sourceWindow.AddHook(deferred);
+            try
+            {
+                Retry(() => sender.Restore(rich));
+                Retry(() =>
+                {
+                    if (!Native.OpenClipboard(source)) throw Native.Error("Open deferred fixture");
+                    try { Native.SetClipboardData(delayed, 0); }
+                    finally { Native.CloseClipboard(); }
+                });
+                Check(Native.IsClipboardFormatAvailable(delayed), "deferred format advertised");
+                Begin();
+                Check(requests == 2 && memory == 0, "source recovered on second render request");
+                clipboard.MarkPasteSent();
+                Check(ReadText(source) == selected.Text, "selection over delayed original");
+                Retry(() => Check(clipboard.RestorePreservedClipboard(), "delayed original restored"));
+                Check(ReadText(source) == rich.Text && ReadNative(source, delayed).SequenceEqual(new byte[8]),
+                    "both delayed and ordinary representations restored");
+            }
+            finally
+            {
+                sourceWindow.RemoveHook(deferred);
+                if (memory != 0) Native.GlobalFree(memory);
+            }
+
             // Explicitly supplied ANSI can fail independently of Unicode.
             // It must never be mistaken for an implicit conversion.
             Retry(() => sender.Restore(ClipPayload.FromText("explicit Unicode original")));
