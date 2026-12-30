@@ -453,40 +453,48 @@ internal static partial class Program
             Check(provider.Requests == 2, "no unbounded render retries");
         }
 
+        var verify = PublishTransientImage(source);
+        var start = Native.GetTickCount64();
+        for (var attempt = 0; ; attempt++)
+        {
+            if (clipboard.TryBeginPreservedPaste(selected, process, () => true, attempt, start)) break;
+            Check(attempt == 0 && !clipboard.PreservationPending, "JXL single clean retry");
+        }
+        restore();
+        verify();
+        for (var repeat = 0; repeat < 3; repeat++)
+        {
+            begin();
+            restore();
+        }
+        verify();
+    }
+
+    internal static Action PublishTransientImage(nint source)
+    {
+        var jxl = Native.RegisterClipboardFormat("image/jxl");
         // Synthetic blue 8x8 JPEG XL image. The first
         // OLE request is stale, subsequent renders agree with Win32.
         var blue = Convert.FromBase64String("/wpBBgATiAIAuAC1nyAAABUqo4wbvJzr+fJDh8W0jesMbbVtYQljs70wSEg4atCaTezEYBgnlSQA");
         var stale = (byte[])blue.Clone();
         stale[stale.Length - 1] ^= 1;
         var transient = new FixtureDataObject(jxl, blue, TYMED.TYMED_HGLOBAL, fixedMemory: true, firstRender: stale);
-        setOle(transient);
+        Retry(() =>
+        {
+            var hr = OleSetClipboard(transient);
+            if (hr == unchecked((int)0x800401D0)) throw new Win32Exception(170, "OLE fixture busy");
+            Marshal.ThrowExceptionForHR(hr);
+        });
         Retry(() => AddNativeFormat(source, jxl, blue));
         var png = Native.RegisterClipboardFormat("image/png");
         var pngBytes = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAACXBIWXMAAAABAAAAAQBPJcTWAAAAEElEQVR4nGNgYPiLAw0pCQB38D9B1yccAwAAAABJRU5ErkJggg==");
         Retry(() => AddNativeFormat(source, png, pngBytes));
-        var start = Native.GetTickCount64();
-        for (var attempt = 0; ; attempt++)
+        return () =>
         {
-            bool ready;
-            try { ready = clipboard.TryBeginPreservedPaste(selected, process, () => true, attempt, start); }
-            catch (ClipboardPreservationException ex)
-            {
-                Console.WriteLine($"JXL transient requests={transient.Requests} {ex.Diagnostic}");
-                throw;
-            }
-            if (ready) break;
-            Check(attempt == 0 && !clipboard.PreservationPending, "JXL single clean retry");
-        }
-        restore();
-        Check(transient.Requests == 2 && ReadNative(source, jxl).SequenceEqual(blue) &&
-            ReadNative(source, png).SequenceEqual(pngBytes), "JXL transient and PNG restored byte for byte");
-        for (var repeat = 0; repeat < 3; repeat++)
-        {
-            begin();
-            restore();
-        }
-        Check(transient.Requests == 2 && ReadNative(source, jxl).SequenceEqual(blue) &&
-            ReadNative(source, png).SequenceEqual(pngBytes), "repeated pastes preserve both images without source rerenders");
+            Console.WriteLine($"JXL transient requests={transient.Requests}");
+            Check(transient.Requests == 2 && ReadNative(source, jxl).SequenceEqual(blue) &&
+                ReadNative(source, png).SequenceEqual(pngBytes), "JXL transient and PNG restored byte for byte");
+        };
     }
 
     // Inspect both actual OLE media independently of the production predicate.
