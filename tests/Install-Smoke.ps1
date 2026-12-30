@@ -194,6 +194,37 @@ function Assert-UnattendedRefusal {
     Assert-ProfileGrant $true
 }
 
+# Add a file after inventory in a disposable copy, interrupt after the
+# directories are clean, then retry using the actual production logic.
+function Test-InterruptedPermissionRepair {
+    $path = Join-Path $context.Data 'diagnostics.log.previous'
+    if (Test-Path -LiteralPath $path) { throw 'Late file fixture already exists.' }
+    $source = Get-Content -LiteralPath (Join-Path $PSScriptRoot '../scripts/ProfileAccess.cs') -Raw
+    $source = $source.Replace('namespace ClipPlusSetup', 'namespace ClipPlusFixture')
+    $source = $source.Replace('if (!repair) return true;', 'if (!repair) return true; File.WriteAllText(Path.Combine(profile, "diagnostics.log.previous"), "fixture");')
+    $source = $source.Replace('var acl = Inspect(handles[i]', 'if (i == 2) throw new IOException("interrupted"); var acl = Inspect(handles[i]')
+    Add-Type -TypeDefinition $source
+    try {
+        $null = [ClipPlusFixture.ProfileAccess]::Check((Split-Path -Parent $context.Data), $context.Sid, $true)
+        throw 'Fixture failed to interrupt repair.'
+    } catch {
+        if ($_.Exception.GetBaseException().Message -ne 'interrupted') { throw }
+    }
+    $folder = Get-Acl -LiteralPath $context.Data
+    if ($folder.GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access).Contains($context.Sid) -or -not (Get-Acl -LiteralPath $path).GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access).Contains($context.Sid)) {
+        throw 'Expected clean directory with residual inherited file grant.'
+    }
+    $root = Split-Path -Parent $context.Data
+    if (-not [ClipPlusSetup.ProfileAccess]::Check($root,$context.Sid,$false) -or
+        -not (Get-Acl -LiteralPath $path).GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access).Contains($context.Sid)) { throw 'Retry must obtain consent again.' }
+    if ([ClipPlusSetup.ProfileAccess]::Check($root,$context.Sid,$true) -or
+        (Get-Acl -LiteralPath $path).GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access).Contains($context.Sid) -or
+        [IO.File]::ReadAllText($path) -ne 'fixture') { throw 'Retry failed to protect the late file.' }
+    Assert-ProfileGrant $false
+    Remove-Item -LiteralPath $path
+    Write-Host 'PASS: consent required again for inherited residue after interrupted repair, late file protected.'
+}
+
 function Test-LegacyRecovery([string]$Installer) {
     Add-ProfileGrant
     Assert-ProfileGrant $true
@@ -227,7 +258,7 @@ function Invoke-InterruptedWizard {
     }
 }
 
-function Invoke-RecoveryInterruption([string]$Boundary) {
+function Invoke-RecoveryInterruption([string]$Boundary, [switch]$Approved) {
     # Modify only disposable copies. The normal setup and Recover action
     # are otherwise identical to the distributed scripts.
     $fixture = Join-Path $fixtureRoot ([Guid]::NewGuid().ToString('N'))
@@ -263,8 +294,9 @@ function Invoke-RecoveryInterruption([string]$Boundary) {
     if ([regex]::Matches($source,[regex]::Escape($anchor)).Count -ne 1) { throw "Recovery fixture anchor changed: $Boundary" }
     $source.Replace($anchor,$replacement) | Set-Content -LiteralPath $script -Encoding utf8BOM
     $powershell = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::System)) 'WindowsPowerShell/v1.0/powershell.exe'
+    $consent = if ($Approved) { ' -RepairProfile' } else { '' }
     $result = Start-Process -FilePath $powershell -Wait -PassThru -ArgumentList (
-        "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""$fixture\Invoke-Setup.ps1"" -Action Recover -ExpectedSid ""$($context.Sid)""")
+        "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""$fixture\Invoke-Setup.ps1"" -Action Recover -ExpectedSid ""$($context.Sid)""$consent")
     if ($result.ExitCode -ne 73 -or -not (Test-Path -LiteralPath $context.Transaction)) {
         $errorPath = Join-Path $fixture 'setup-error.txt'
         if (Test-Path -LiteralPath $errorPath) { Get-Content -LiteralPath $errorPath | Write-Host }
@@ -312,9 +344,13 @@ function Invoke-InterruptedRollback([bool]$HadPrevious) {
             throw 'Rollback interruption did not leave the restored previous package intact.'
         }
         Write-Host 'PASS: repeated recovery interrupted after restoring the previous package.'
+        if ($null -ne (Get-OwnedTask $context)) { throw 'Unexpected live task before recovery.' }
+        Add-ProfileGrant
+        Assert-UnattendedRefusal
     }
 
-    Invoke-RecoveryInterruption 'during-cleanup'
+    Invoke-RecoveryInterruption 'during-cleanup' -Approved:$HadPrevious
+    if ($HadPrevious) { Assert-ProfileGrant $false }
     if ((Get-Content -LiteralPath $journal -Raw | ConvertFrom-Json).phase -ne 'rolled-back' -or
         -not (Test-Path -LiteralPath $discard -PathType Container) -or
         (Test-Path -LiteralPath $marker) -or
@@ -744,6 +780,9 @@ try {
             Assert-UnattendedRefusal
             if ((Get-ReadyInstance $context ([datetime]::MinValue)).pid -ne $previousPid -or
                 (Test-Path -LiteralPath $context.Transaction)) { throw 'Consent check interrupted the running app.' }
+            Add-Type -Path (Join-Path $PSScriptRoot '../scripts/ProfileAccess.cs')
+            Test-InterruptedPermissionRepair
+            Add-ProfileGrant
             Invoke-Wizard $faultFile "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TestFault=confirm-install /LOG=""$faultLog"""
             Assert-ProfileGrant $false
             Write-Host 'PASS: current upgrade refused before stop, confirmed repair preserved history and restarted.'

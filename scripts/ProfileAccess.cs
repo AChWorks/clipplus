@@ -109,6 +109,16 @@ namespace ClipPlusSetup
         }
 
         public static bool Check(string root, string sid, bool consent) {
+            bool needed = InspectTree(root, sid, consent);
+            if (!consent || !needed) return needed;
+            // A running app may create a file between enumeration and removal
+            // of directory grants. Reopen the sealed tree to catch that file.
+            // A crash at either step is also recoverable on the next check.
+            if (InspectTree(root, sid, true) && InspectTree(root, sid, false)) throw Unexpected();
+            return false;
+        }
+
+        static bool InspectTree(string root, string sid, bool repair) {
             var handles = new List<SafeFileHandle>();
             try {
                 var parent = Pin(root, true, handles);
@@ -117,17 +127,19 @@ namespace ClipPlusSetup
                 string profile = Path.Combine(root, sid);
                 var child = Pin(profile, true, handles);
                 if (child != null) needed |= Inspect(child, sid, true) != null;
-                if (!needed) return false;
+                bool unknown = false;
                 if (child != null) {
                     foreach (var path in Directory.GetFileSystemEntries(profile)) {
-                        if (!Files.Contains(Path.GetFileName(path))) throw Unexpected();
-                        Inspect(Pin(path, false, handles), sid, false);
+                        if (!Files.Contains(Path.GetFileName(path))) { unknown = true; continue; }
+                        needed |= Inspect(Pin(path, false, handles), sid, false) != null;
                     }
                 }
-                if (!consent) return true;
-                // Children first. An interrupted repair leaves the directory
-                // grant detectable for retry. Never restore unnecessary access.
-                for (int i = handles.Count - 1; i >= 0; i--) {
+                if (!needed) return false;
+                if (unknown) throw Unexpected();
+                if (!repair) return true;
+                // Remove the source of inheritance first. Recheck each
+                // pinned object before writing just its DACL.
+                for (int i = 0; i < handles.Count; i++) {
                     var acl = Inspect(handles[i], sid, i < 2);
                     if (acl == null) continue;
                     int error = SetSecurityInfo(handles[i], FileObject, Dacl, IntPtr.Zero, IntPtr.Zero, acl, IntPtr.Zero);
@@ -135,7 +147,7 @@ namespace ClipPlusSetup
                 }
                 for (int i = 0; i < handles.Count; i++)
                     if (Inspect(handles[i], sid, i < 2) != null) throw Unexpected();
-                return false;
+                return true;
             } finally {
                 foreach (var handle in handles) handle.Dispose();
             }

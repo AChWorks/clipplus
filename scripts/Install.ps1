@@ -332,6 +332,29 @@ function Undo-Transaction($Context, $State) {
     Remove-Transaction $Context
 }
 
+# The live task can be the new task or absent after interrupted rollback.
+# Recovery will resume the saved task, whose default RunLevel is LeastPrivilege.
+function Get-SavedStartupLevel($Context) {
+    $xml = New-Object System.Xml.XmlDocument
+    $xml.XmlResolver = $null
+    $settings = [System.Xml.XmlReaderSettings]::new()
+    $settings.DtdProcessing = [System.Xml.DtdProcessing]::Prohibit
+    $reader = [System.Xml.XmlReader]::Create((Join-Path $Context.Transaction 'previous-task.xml'), $settings)
+    try { $xml.Load($reader) } finally { $reader.Dispose() }
+    $ns = [System.Xml.XmlNamespaceManager]::new($xml.NameTable)
+    $ns.AddNamespace('t', 'http://schemas.microsoft.com/windows/2004/02/mit/task')
+    $principals = $xml.SelectNodes('/t:Task/t:Principals/t:Principal', $ns)
+    if ($principals.Count -ne 1) { throw 'Unexpected saved startup principal.' }
+    $user = $principals[0].SelectSingleNode('t:UserId', $ns)
+    if ($null -eq $user -or (ConvertTo-AccountSid $user.InnerText) -ne $Context.Sid) {
+        throw 'Saved startup principal does not match this account.'
+    }
+    $level = $principals[0].SelectSingleNode('t:RunLevel', $ns)
+    if ($null -eq $level -or $level.InnerText -eq 'LeastPrivilege') { return 'Limited' }
+    if ($level.InnerText -eq 'HighestAvailable') { return 'Highest' }
+    throw 'Unexpected saved startup privileges.'
+}
+
 function Recover-Transaction($Context) {
     if (-not (Test-Path -LiteralPath $Context.Transaction)) { return }
     Assert-Tree $Context.Transaction
@@ -354,10 +377,10 @@ function Recover-Transaction($Context) {
         Write-Host 'Completed cleanup of committed setup.'
         return
     }
-    if ($Phase -eq 'Recover' -and $state.phase -eq 'activating' -and $state.wasRunning) {
+    if ($Phase -eq 'Recover' -and $state.phase -eq 'activating' -and $state.hadTask -and $state.wasRunning) {
         Assert-RecoverySnapshots $Context $state
-        $task = Get-OwnedTask $Context
-        if ($null -ne $task) { Confirm-ProfileAccess $Context $task.Principal.RunLevel }
+        $null = Get-OwnedTask $Context
+        Confirm-ProfileAccess $Context (Get-SavedStartupLevel $Context)
     }
     $phase = $state.phase
     Undo-Transaction $Context $state
