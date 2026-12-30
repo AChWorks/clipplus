@@ -51,6 +51,8 @@ internal sealed partial class WindowsClipboard
     private readonly uint _oleDataObject = Registered("DataObject");
     private readonly uint _oleMetadata = Registered("Ole Private Data");
     private readonly uint _preferredDropEffect = Registered("Preferred DropEffect");
+    private readonly uint _jxl = Registered("image/jxl");
+    private readonly uint _mimePng = Registered("image/png");
     private readonly uint _fileContents = Registered("FileContents");
 
     internal bool PreservationPending => _preservation is not null;
@@ -71,6 +73,19 @@ internal sealed partial class WindowsClipboard
         private readonly ulong _started = Native.GetTickCount64();
         private uint? _firstMismatchFormat;
 
+        private (uint Sequence, nint Owner)? _imageSource;
+
+        // Called only under the clipboard lock, after all formats have been
+        // materialized. A different copy cannot inherit the first comparison.
+        internal bool ConfirmNativeJxl(uint jxl, uint sequence, nint owner)
+        {
+            if (sequence == 0 || owner == 0) return false;
+            if (_firstMismatchFormat.HasValue)
+                return _firstMismatchFormat == jxl && _imageSource == (sequence, owner);
+            _imageSource = (sequence, owner);
+            return false;
+        }
+
         internal bool TryReserveRetry(ClipboardPreservationException error, int attempt)
         {
             error.FirstMismatchFormat = _firstMismatchFormat;
@@ -88,10 +103,9 @@ internal sealed partial class WindowsClipboard
     internal bool TryBeginPreservedPaste(ClipPayload payload, uint targetProcess, Func<bool> canPublish,
         int attempt, PasteRetryBudget budget)
     {
-        try { return BeginPreservedPaste(payload, targetProcess, canPublish); }
+        try { return BeginPreservedPaste(payload, targetProcess, canPublish, budget: budget); }
         catch (ClipboardPreservationException ex) when (!PreservationPending)
         {
-            // Never select one side of a disagreement or trim a suffix.
             // Release the lock, discard all handles and revalidate from scratch.
             if (!budget.TryReserveRetry(ex, attempt)) throw;
             return false;
@@ -99,7 +113,7 @@ internal sealed partial class WindowsClipboard
     }
 
     internal bool BeginPreservedPaste(ClipPayload payload, uint targetProcess, Func<bool> canPublish,
-        Func<uint, nint, nint>? publish = null)
+        Func<uint, nint, nint>? publish = null, PasteRetryBudget? budget = null)
     {
         if (_preservation is not null) throw new InvalidOperationException("Clipboard preservation is already pending.");
         RenderFailure = null;
@@ -129,7 +143,7 @@ internal sealed partial class WindowsClipboard
                 if (before != Sequence || owner != Native.GetClipboardOwner())
                     return false;
                 var originalInventory = EnumerateLocked();
-                SnapshotLocked(original, originalInventory, oleFormats);
+                SnapshotLocked(original, originalInventory, oleFormats, budget);
                 // A delayed source may change its advertised data during a read.
                 // Never replace a snapshot assembled across such generations.
                 if (before != Sequence || !originalInventory.SequenceEqual(EnumerateLocked()) ||
@@ -338,7 +352,7 @@ internal sealed partial class WindowsClipboard
         }
     }
 
-    private void SnapshotLocked(NativeFormats original, List<uint> ids, OleSnapshot? oleFormats)
+    private void SnapshotLocked(NativeFormats original, List<uint> ids, OleSnapshot? oleFormats, PasteRetryBudget? budget)
     {
         // An Explorer Cut can depend on live source-side delete-on-paste
         // coordination. Do not turn that operation into an unsafe imitation.
@@ -355,6 +369,7 @@ internal sealed partial class WindowsClipboard
             if ((BitConverter.ToUInt32(effect, 0) & 2) != 0)
                 throw new ClipboardPreservationException(PreservationFailure.Cut, _preferredDropEffect);
         }
+        var matchedPng = false;
         foreach (var format in ids)
         {
             if (format == _oleDataObject || format == _oleMetadata) continue;
@@ -366,11 +381,22 @@ internal sealed partial class WindowsClipboard
             // A failed read cannot tell us which representation was lost.
             if (handle == 0)
                 throw new ClipboardPreservationException(PreservationFailure.NativeRead, format, Marshal.GetLastWin32Error());
-            if (oleFormats is not null && oleFormats.TryTransfer(format, handle, original))
+            if (oleFormats is not null && oleFormats.TryTransfer(format, handle, original,
+                stageNativeJxl: format == _jxl && !oleFormats.JxlStream))
+            {
+                if (format == _mimePng || format == _formats[ClipFormat.Png]) matchedPng = true;
                 continue;
+            }
             original.Add(format, NativeFormats.Copy(format, handle));
         }
         oleFormats?.EnsureComplete(original);
+        // Keep the complete native encoding only on a repeated, same-size
+        // JXL disagreement. Require an independently duplicated CF_BITMAP
+        // or an identical PNG from both APIs. No pixel decoding or trimming.
+        if (oleFormats?.StagedNativeJxl == true &&
+            ((!matchedPng && !original.Contains(2)) ||
+             budget?.ConfirmNativeJxl(_jxl, Sequence, Native.GetClipboardOwner()) != true))
+            throw new ClipboardPreservationException(PreservationFailure.OleNativeMismatch, _jxl);
     }
 
     private OleSnapshot StaticOleFormats()
@@ -448,6 +474,7 @@ internal sealed partial class WindowsClipboard
             {
                 id = (ushort)item.cfFormat;
                 result.VerifyStream(data, item);
+                if (id == _jxl) result.JxlStream = true;
             }
             return result;
         }
@@ -463,14 +490,17 @@ internal sealed partial class WindowsClipboard
         }
     }
 
-    // The flat OLE copy becomes the recovery handle only after byte-for-byte
-    // native verification. Failed or partial snapshots free all untransferred
+    // The owned recovery handle must hold the entire native representation.
+    // Failed or partial snapshots free all untransferred
     // handles. Scratch space is per operation, independent of image size.
     internal sealed class OleSnapshot : IDisposable
     {
         private readonly Dictionary<uint, nint> _handles = new();
         private readonly byte[] _left = new byte[8192];
         private readonly byte[] _right = new byte[8192];
+
+        internal bool JxlStream { get; set; }
+        internal bool StagedNativeJxl { get; private set; }
 
         internal void TrackNonGlobal(uint id) => _handles[id] = 0;
 
@@ -535,7 +565,7 @@ internal sealed partial class WindowsClipboard
             public void Dispose() => Native.GlobalUnlock(_handle);
         }
 
-        private void Compare(uint id, nint expected, LockedGlobal actual, bool duplicate)
+        private void Compare(uint id, nint expected, LockedGlobal actual, bool duplicate, bool stageNativeJxl = false)
         {
             using var previous = new LockedGlobal(expected, id);
             if (previous.Length != actual.Length)
@@ -545,16 +575,20 @@ internal sealed partial class WindowsClipboard
                 count = Math.Min(_left.Length, previous.Length - offset);
                 Marshal.Copy(IntPtr.Add(previous.Pointer, offset), _left, 0, count);
                 Marshal.Copy(IntPtr.Add(actual.Pointer, offset), _right, 0, count);
-                if (!_left.AsSpan(0, count).SequenceEqual(_right.AsSpan(0, count)))
+                if (_left.AsSpan(0, count).SequenceEqual(_right.AsSpan(0, count))) continue;
+                if (!stageNativeJxl)
                     throw new ClipboardPreservationException(duplicate ? PreservationFailure.OleConflict : PreservationFailure.OleNativeMismatch, id);
+                // Update only our private recovery allocation, never the source.
+                Marshal.Copy(_right, 0, IntPtr.Add(previous.Pointer, offset), count);
+                StagedNativeJxl = true;
             }
         }
 
-        internal bool TryTransfer(uint id, nint native, NativeFormats original)
+        internal bool TryTransfer(uint id, nint native, NativeFormats original, bool stageNativeJxl = false)
         {
             if (!_handles.TryGetValue(id, out var handle) || handle == 0) return false;
             using var actual = new LockedGlobal(native, id);
-            Compare(id, handle, actual, duplicate: false);
+            Compare(id, handle, actual, duplicate: false, stageNativeJxl: stageNativeJxl);
             original.Add(id, handle);
             _handles.Remove(id);
             return true;
