@@ -526,7 +526,8 @@ internal static partial class Program
         var blue = Convert.FromBase64String("/wpBBgATiAIAuAC1nyAAABUqo4wbvJzr+fJDh8W0jesMbbVtYQljs70wSEg4atCaTezEYBgnlSQA");
         var stale = (byte[])blue.Clone();
         stale[stale.Length - 1] ^= 1;
-        var transient = new FixtureDataObject(jxl, blue, TYMED.TYMED_HGLOBAL, fixedMemory: true, firstRender: stale);
+        var transient = new FixtureDataObject(jxl, blue, TYMED.TYMED_HGLOBAL, fixedMemory: true, firstRender: stale,
+            firstRenderDelayMs: 300);
         SetOleClipboard(transient);
         Retry(() => AddNativeFormat(source, jxl, blue));
         var png = Native.RegisterClipboardFormat("image/png");
@@ -604,7 +605,7 @@ internal static partial class Program
     private sealed class FixtureDataObject(uint id, byte[] bytes, TYMED media, int index = -1,
         bool differingStream = false, int? streamLength = null, int? transferPosition = null,
         TYMED[]? descriptors = null, int? getError = null, bool fixedMemory = false, byte[]? firstRender = null,
-        Dictionary<uint, byte[]>? extraGlobals = null) : OleDataObject
+        Dictionary<uint, byte[]>? extraGlobals = null, int firstRenderDelayMs = 0) : OleDataObject
     {
         internal int Requests { get; private set; }
         internal static FORMATETC Format(uint id, TYMED medium, int index = -1) => new()
@@ -623,6 +624,12 @@ internal static partial class Program
             if (getError is int error) throw new COMException("Synthetic OLE read failure", error);
             Marshal.ThrowExceptionForHR(QueryGetData(ref format));
             Requests++;
+            // Model an encoder which takes longer than the transient read budget.
+            if (Requests == 1 && firstRenderDelayMs > 0)
+            {
+                Console.WriteLine($"Synthetic first OLE render delay={firstRenderDelayMs}ms");
+                System.Threading.Thread.Sleep(firstRenderDelayMs);
+            }
             var rendered = (ushort)format.cfFormat != id ? extraGlobals![(ushort)format.cfFormat] :
                 Requests == 1 && firstRender is not null ? firstRender : bytes;
             var global = Native.GlobalAlloc(fixedMemory ? 0u : 0x42u, (nuint)rendered.Length);
