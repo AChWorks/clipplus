@@ -61,19 +61,34 @@ internal sealed partial class WindowsClipboard
     internal const int PasteRetries = 5;
     internal const int PasteRetryDelayMs = 40;
 
+    // One budget per paste, including time spent waiting for the clipboard.
+    // Contention before the first comparison does not spend the one fresh
+    // comparison allowed for a lazily rendered representation.
+    internal sealed class PasteRetryBudget
+    {
+        private readonly ulong _started = Native.GetTickCount64();
+        private bool _retriedMismatch;
+
+        internal bool CanRetry(ClipboardPreservationException error, int attempt) =>
+            attempt < PasteRetries && Native.GetTickCount64() - _started < PasteRetries * PasteRetryDelayMs &&
+            (error.Retryable || (!_retriedMismatch &&
+                error.Reason is PreservationFailure.OleNativeMismatch or PreservationFailure.OleNativeLength));
+
+        internal void RecordRetry(ClipboardPreservationException error)
+        {
+            if (!error.Retryable) _retriedMismatch = true;
+        }
+    }
+
     internal bool TryBeginPreservedPaste(ClipPayload payload, uint targetProcess, Func<bool> canPublish,
-        int attempt, ulong started)
+        int attempt, PasteRetryBudget budget)
     {
         try { return BeginPreservedPaste(payload, targetProcess, canPublish); }
-        // A lazily generated representation can settle after the first render.
-        // Allow just one fresh snapshot for a disagreement. Never select one
-        // side, trim a suffix or publish until the full comparison succeeds.
-        catch (ClipboardPreservationException ex) when (!PreservationPending &&
-            (ex.Retryable || (attempt == 0 && ex.Reason is PreservationFailure.OleNativeMismatch or PreservationFailure.OleNativeLength)) &&
-            attempt < PasteRetries && Native.GetTickCount64() - started < PasteRetries * PasteRetryDelayMs)
+        catch (ClipboardPreservationException ex) when (!PreservationPending && budget.CanRetry(ex, attempt))
         {
-            // Retry from scratch after releasing the lock and discarding all
-            // partial handles. Do not multiply the wait for a stalled source.
+            // Never select one side of a disagreement or trim a suffix.
+            // Release the lock, discard all handles and revalidate from scratch.
+            budget.RecordRetry(ex);
             return false;
         }
     }

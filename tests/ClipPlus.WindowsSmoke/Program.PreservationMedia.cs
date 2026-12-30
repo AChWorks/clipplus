@@ -46,16 +46,6 @@ internal static partial class Program
                 }
             });
         }
-        void SetOleClipboard(OleDataObject value)
-        {
-            Retry(() =>
-            {
-                var hr = OleSetClipboard(value);
-                if (hr == unchecked((int)0x800401D0))
-                    throw new Win32Exception(170, "OLE clipboard busy in synthetic fixture");
-                Marshal.ThrowExceptionForHR(hr);
-            });
-        }
         void Restore()
         {
             clipboard.MarkPasteSent();
@@ -164,7 +154,7 @@ internal static partial class Program
             finally { Native.CloseClipboard(); }
         });
 
-        VerifyImageSnapshots(source, clipboard, selected, process, SetOleClipboard, Begin, Restore);
+        VerifyImageSnapshots(source, clipboard, selected, process, Begin, Restore);
 
         var format = Native.RegisterClipboardFormat("ClipPlus flat OLE synthetic fixture");
         // Use a complete deterministic binary representation, not a
@@ -360,7 +350,7 @@ internal static partial class Program
     }
 
     private static void VerifyImageSnapshots(nint source, WindowsClipboard clipboard, ClipPayload selected,
-        uint process, Action<OleDataObject> setOle, Action begin, Action restore)
+        uint process, Action begin, Action restore)
     {
         var jxl = Native.RegisterClipboardFormat("image/jxl");
         foreach (var size in new[] { 31, 4097, 65533, 1048579, 8388608 })
@@ -368,7 +358,7 @@ internal static partial class Program
             var pixels = new byte[size];
             new Random(23).NextBytes(pixels);
             var provider = new FixtureDataObject(jxl, pixels, TYMED.TYMED_HGLOBAL, fixedMemory: true);
-            setOle(provider);
+            SetOleClipboard(provider);
             var before = GC.GetTotalMemory(true);
             var startedAt = System.Diagnostics.Stopwatch.StartNew();
             begin();
@@ -378,20 +368,7 @@ internal static partial class Program
             Check(ReadNative(source, jxl).AsSpan().SequenceEqual(pixels), "fixed HGLOBAL preserved including final byte");
         }
 
-        // Model a Qt-style provider offering several encodings plus a
-        // marker. Opaque synthetic buffers exercise transfer, not decoding.
-        var large = new byte[8 * 1024 * 1024];
-        var alternatives = new Dictionary<uint, byte[]>
-        {
-            [Native.RegisterClipboardFormat("image/jpeg")] = new byte[4 * 1024 * 1024 + 1],
-            [Native.RegisterClipboardFormat("image/png")] = new byte[6 * 1024 * 1024 + 3],
-            [Native.RegisterClipboardFormat("application/x-td-use-jpeg")] = new byte[] { 49 }
-        };
-        var random = new Random(23);
-        random.NextBytes(large);
-        foreach (var alt in alternatives.Values.Where(value => value.Length > 1)) random.NextBytes(alt);
-        var multi = new FixtureDataObject(jxl, large, TYMED.TYMED_HGLOBAL, fixedMemory: true, extraGlobals: alternatives);
-        setOle(multi);
+        var multi = PublishLargeImages(source);
         using (var current = System.Diagnostics.Process.GetCurrentProcess())
         {
             var managed = GC.GetTotalMemory(true);
@@ -404,7 +381,7 @@ internal static partial class Program
             current.Refresh();
             var privateDelta = current.PrivateMemorySize64 - initial;
             restore();
-            var reads = multi.Requests;
+            var reads = multi.Requests();
             for (var repeat = 0; repeat < 4; repeat++)
             {
                 begin();
@@ -412,11 +389,10 @@ internal static partial class Program
             }
             clock.Stop();
             current.Refresh();
-            Console.WriteLine($"JXL multi 5 pastes: requests={multi.Requests} managedDelta={staged} privateDelta={privateDelta} " +
+            Console.WriteLine($"JXL multi 5 pastes: requests={multi.Requests()} managedDelta={staged} privateDelta={privateDelta} " +
                 $"elapsed={clock.ElapsedMilliseconds}ms cpu={(current.TotalProcessorTime - cpu).TotalMilliseconds:F1}ms");
-            Check(reads == multi.Requests && ReadNative(source, jxl).AsSpan().SequenceEqual(large) &&
-                alternatives.All(pair => ReadNative(source, pair.Key).AsSpan().SequenceEqual(pair.Value)),
-                "multi-format images and marker restored exactly without more provider calls");
+            Check(reads == multi.Requests(), "repeated restores require no more provider calls");
+            multi.Verify();
         }
 
         // Force a real same-owner disagreement without changing OLE data.
@@ -425,19 +401,20 @@ internal static partial class Program
         {
             var wrong = new byte[length];
             if (length == conflict.Length) wrong[length - 1] = 1;
-            var provider = new FixtureDataObject(jxl, conflict, TYMED.TYMED_HGLOBAL);
-            setOle(provider);
+            var provider = new FixtureDataObject(jxl, conflict, TYMED.TYMED_HGLOBAL, initiallyBusy: true);
+            SetOleClipboard(provider);
             Retry(() => AddNativeFormat(source, jxl, wrong));
             var sequence = clipboard.Sequence;
             var owner = Native.GetClipboardOwner();
             var reachedPublication = false;
-            var startTime = Native.GetTickCount64();
+            var budget = new WindowsClipboard.PasteRetryBudget();
+            VerifyBusy(budget);
             for (var attempt = 0; attempt < 2; attempt++)
             {
                 try
                 {
                     var success = clipboard.TryBeginPreservedPaste(selected, process,
-                        () => reachedPublication = true, attempt, startTime);
+                        () => reachedPublication = true, attempt + 1, budget);
                     Check(!success && attempt == 0, "JXL disagreement allows only one fresh read");
                 }
                 catch (ClipboardPreservationException ex)
@@ -453,11 +430,12 @@ internal static partial class Program
             Check(provider.Requests == 2, "no unbounded render retries");
         }
 
-        var verify = PublishTransientImage(source);
-        var start = Native.GetTickCount64();
+        var verify = PublishTransientImage(source, initiallyBusy: true);
+        var retryBudget = new WindowsClipboard.PasteRetryBudget();
+        VerifyBusy(retryBudget);
         for (var attempt = 0; ; attempt++)
         {
-            if (clipboard.TryBeginPreservedPaste(selected, process, () => true, attempt, start)) break;
+            if (clipboard.TryBeginPreservedPaste(selected, process, () => true, attempt + 1, retryBudget)) break;
             Check(attempt == 0 && !clipboard.PreservationPending, "JXL single clean retry");
         }
         restore();
@@ -468,9 +446,56 @@ internal static partial class Program
             restore();
         }
         verify();
+
+        void VerifyBusy(WindowsClipboard.PasteRetryBudget budget)
+        {
+            try
+            {
+                clipboard.TryBeginPreservedPaste(selected, process, () => true, 0, budget);
+                throw new InvalidOperationException("Initial OLE contention did not propagate.");
+            }
+            catch (Win32Exception ex) when (WindowsClipboard.IsBusy(ex))
+            {
+                Check(!clipboard.PreservationPending, "OLE contention before first comparison leaves no pending data");
+            }
+        }
     }
 
-    internal static Action PublishTransientImage(nint source)
+    private static void SetOleClipboard(OleDataObject value)
+    {
+        Retry(() =>
+        {
+            var hr = OleSetClipboard(value);
+            if (hr == unchecked((int)0x800401D0))
+                throw new Win32Exception(170, "OLE clipboard busy in synthetic fixture");
+            Marshal.ThrowExceptionForHR(hr);
+        });
+    }
+
+    internal static (Func<int> Requests, Action Verify) PublishLargeImages(nint source)
+    {
+        var jxl = Native.RegisterClipboardFormat("image/jxl");
+        // Model a Qt-style provider offering several encodings plus a
+        // marker. Opaque synthetic buffers exercise transfer, not decoding.
+        var large = new byte[8 * 1024 * 1024];
+        var alternatives = new Dictionary<uint, byte[]>
+        {
+            [Native.RegisterClipboardFormat("image/jpeg")] = new byte[4 * 1024 * 1024 + 1],
+            [Native.RegisterClipboardFormat("image/png")] = new byte[6 * 1024 * 1024 + 3],
+            [Native.RegisterClipboardFormat("application/x-td-use-jpeg")] = new byte[] { 49 }
+        };
+        var random = new Random(23);
+        random.NextBytes(large);
+        foreach (var alt in alternatives.Values.Where(value => value.Length > 1)) random.NextBytes(alt);
+        var multi = new FixtureDataObject(jxl, large, TYMED.TYMED_HGLOBAL, fixedMemory: true, extraGlobals: alternatives);
+        SetOleClipboard(multi);
+        return (() => multi.Requests, () =>
+            Check(ReadNative(source, jxl).AsSpan().SequenceEqual(large) &&
+                alternatives.All(pair => ReadNative(source, pair.Key).AsSpan().SequenceEqual(pair.Value)),
+                "multi-format images and marker restored exactly"));
+    }
+
+    internal static Action PublishTransientImage(nint source, bool initiallyBusy = false)
     {
         var jxl = Native.RegisterClipboardFormat("image/jxl");
         // Synthetic blue 8x8 JPEG XL image. The first
@@ -478,13 +503,8 @@ internal static partial class Program
         var blue = Convert.FromBase64String("/wpBBgATiAIAuAC1nyAAABUqo4wbvJzr+fJDh8W0jesMbbVtYQljs70wSEg4atCaTezEYBgnlSQA");
         var stale = (byte[])blue.Clone();
         stale[stale.Length - 1] ^= 1;
-        var transient = new FixtureDataObject(jxl, blue, TYMED.TYMED_HGLOBAL, fixedMemory: true, firstRender: stale);
-        Retry(() =>
-        {
-            var hr = OleSetClipboard(transient);
-            if (hr == unchecked((int)0x800401D0)) throw new Win32Exception(170, "OLE fixture busy");
-            Marshal.ThrowExceptionForHR(hr);
-        });
+        var transient = new FixtureDataObject(jxl, blue, TYMED.TYMED_HGLOBAL, fixedMemory: true, firstRender: stale, initiallyBusy: initiallyBusy);
+        SetOleClipboard(transient);
         Retry(() => AddNativeFormat(source, jxl, blue));
         var png = Native.RegisterClipboardFormat("image/png");
         var pngBytes = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAACXBIWXMAAAABAAAAAQBPJcTWAAAAEElEQVR4nGNgYPiLAw0pCQB38D9B1yccAwAAAABJRU5ErkJggg==");
@@ -561,7 +581,7 @@ internal static partial class Program
     private sealed class FixtureDataObject(uint id, byte[] bytes, TYMED media, int index = -1,
         bool differingStream = false, int? streamLength = null, int? transferPosition = null,
         TYMED[]? descriptors = null, int? getError = null, bool fixedMemory = false, byte[]? firstRender = null,
-        Dictionary<uint, byte[]>? extraGlobals = null) : OleDataObject
+        Dictionary<uint, byte[]>? extraGlobals = null, bool initiallyBusy = false) : OleDataObject
     {
         internal int Requests { get; private set; }
         internal static FORMATETC Format(uint id, TYMED medium, int index = -1) => new()
@@ -577,6 +597,11 @@ internal static partial class Program
 
         public void GetData(ref FORMATETC format, out STGMEDIUM medium)
         {
+            if (initiallyBusy)
+            {
+                initiallyBusy = false;
+                throw new COMException("Synthetic OLE contention", unchecked((int)0x800401D0));
+            }
             if (getError is int error) throw new COMException("Synthetic OLE read failure", error);
             Marshal.ThrowExceptionForHR(QueryGetData(ref format));
             Requests++;

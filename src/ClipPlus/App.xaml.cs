@@ -464,7 +464,7 @@ public partial class App : Application
                 }
             }
 
-            var started = Native.GetTickCount64();
+            var budget = new WindowsClipboard.PasteRetryBudget();
             for (var attempt = 0; ; attempt++)
             {
                 if (target is not null && !target.IsForeground)
@@ -480,7 +480,7 @@ public partial class App : Application
                         break;
                     }
                     if (_clipboard.TryBeginPreservedPaste(payload, target!.Process, () =>
-                        target!.IsForeground && !Native.ModifiersDown && !Native.Down(0x0D), attempt, started)) break;
+                        target!.IsForeground && !Native.ModifiersDown && !Native.Down(0x0D), attempt, budget)) break;
                     if (attempt >= WindowsClipboard.PasteRetries)
                     {
                         Report("Paste canceled because the clipboard or active application changed.");
