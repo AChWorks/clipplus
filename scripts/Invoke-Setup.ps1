@@ -4,7 +4,8 @@
 param(
     [Parameter(Mandatory)][ValidateSet('Identity','StartupState','Install','Commit','Rollback','Recover','Uninstall')][string]$Action,
     [ValidateSet('Preserve','Highest','Limited')][string]$StartupMode = 'Preserve',
-    [string]$ExpectedSid = ''
+    [string]$ExpectedSid = '',
+    [switch]$RepairProfile
 )
 $ErrorActionPreference = 'Stop'
 # The installer invokes Windows PowerShell 5.1 even when its parent is pwsh.
@@ -23,6 +24,7 @@ try {
         Assert-NoReparsePoint $log
         Remove-Item -LiteralPath $log -Force
     }
+    $global:LASTEXITCODE = 0
     switch ($Action) {
         Identity {
             [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'sid.txt'), $context.Sid, [Text.Encoding]::ASCII)
@@ -42,10 +44,12 @@ try {
             [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'startup-warning.txt'), $warning, [Text.Encoding]::ASCII)
         }
         Install {
-            & (Join-Path $PSScriptRoot 'Install.ps1') -StartupMode $StartupMode
+            & (Join-Path $PSScriptRoot 'Install.ps1') -StartupMode $StartupMode -RepairProfile:$RepairProfile
+            if ($global:LASTEXITCODE -eq 42) { exit 42 }
         }
         Recover {
-            & (Join-Path $PSScriptRoot 'Install.ps1') -Phase Recover
+            & (Join-Path $PSScriptRoot 'Install.ps1') -Phase Recover -RepairProfile:$RepairProfile
+            if ($global:LASTEXITCODE -eq 42) { exit 42 }
         }
         Commit {
             & (Join-Path $PSScriptRoot 'Install.ps1') -Phase Commit
