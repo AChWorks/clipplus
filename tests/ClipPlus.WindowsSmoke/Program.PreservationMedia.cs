@@ -164,64 +164,7 @@ internal static partial class Program
             finally { Native.CloseClipboard(); }
         });
 
-        var jxl = Native.RegisterClipboardFormat("image/jxl");
-        foreach (var size in new[] { 31, 4097, 65533, 1048579, 8388608 })
-        {
-            var pixels = new byte[size];
-            new Random(23).NextBytes(pixels);
-            var provider = new FixtureDataObject(jxl, pixels, TYMED.TYMED_HGLOBAL, fixedMemory: true);
-            SetOleClipboard(provider);
-            var before = GC.GetTotalMemory(true);
-            var startedAt = System.Diagnostics.Stopwatch.StartNew();
-            try
-            {
-                Begin();
-                var delta = GC.GetTotalMemory(false) - before;
-                Restore();
-                Console.WriteLine($"JXL size={size} requests={provider.Requests} elapsed={startedAt.ElapsedMilliseconds}ms managedDelta={delta}");
-            }
-            catch (ClipboardPreservationException ex)
-            {
-                Console.WriteLine($"JXL size={size} requests={provider.Requests} {ex.Diagnostic}");
-            }
-            var actual = ReadNative(source, jxl);
-            Console.WriteLine($"JXL native={actual.Length} payloadEqual={actual.Take(size).SequenceEqual(pixels)}");
-        }
-        var conflict = new byte[128];
-        SetOleClipboard(new FixtureDataObject(jxl, conflict, TYMED.TYMED_HGLOBAL));
-        var changed = (byte[])conflict.Clone();
-        changed[127] = 1;
-        Retry(() => AddNativeFormat(source, jxl, changed));
-        try { Begin(); throw new InvalidOperationException("Unexpected JXL replacement"); }
-        catch (ClipboardPreservationException ex)
-        {
-            Console.WriteLine($"JXL explicit conflict {ex.Diagnostic}");
-            Check(ex.Reason == PreservationFailure.OleNativeMismatch && ex.Format == jxl, "JXL disagreement reproduced");
-        }
-
-        // Synthetic blue 8x8 JPEG XL image. The first
-        // OLE request is stale, subsequent renders agree with Win32.
-        var blue = Convert.FromBase64String("/wpBBgATiAIAuAC1nyAAABUqo4wbvJzr+fJDh8W0jesMbbVtYQljs70wSEg4atCaTezEYBgnlSQA");
-        var stale = (byte[])blue.Clone();
-        stale[stale.Length - 1] ^= 1;
-        var transient = new FixtureDataObject(jxl, blue, TYMED.TYMED_HGLOBAL, fixedMemory: true, firstRender: stale);
-        SetOleClipboard(transient);
-        Retry(() => AddNativeFormat(source, jxl, blue));
-        var start = Native.GetTickCount64();
-        for (var attempt = 0; ; attempt++)
-        {
-            bool ready;
-            try { ready = clipboard.TryBeginPreservedPaste(selected, process, () => true, attempt, start); }
-            catch (ClipboardPreservationException ex)
-            {
-                Console.WriteLine($"JXL transient requests={transient.Requests} {ex.Diagnostic}");
-                throw;
-            }
-            if (ready) break;
-            Check(attempt == 0 && !clipboard.PreservationPending, "JXL single clean retry");
-        }
-        Restore();
-        Check(ReadNative(source, jxl).SequenceEqual(blue), "JXL transient restored byte for byte");
+        VerifyImageSnapshots(source, clipboard, selected, process, SetOleClipboard, Begin, Restore);
 
         var format = Native.RegisterClipboardFormat("ClipPlus flat OLE synthetic fixture");
         // Use a complete deterministic binary representation, not a
@@ -285,11 +228,21 @@ internal static partial class Program
                                       new[] { TYMED.TYMED_HGLOBAL, TYMED.TYMED_ISTREAM } })
         {
             var split = new FixtureDataObject(format, bytes, both, descriptors: order);
-            Check(clipboard.ReadStaticOleFormats(split)[format]!.SequenceEqual(bytes),
-                $"separate equivalent OLE descriptors accepted with {order[0]} first");
+            using (var snapshot = clipboard.ReadStaticOleFormats(split))
+            using (var native = new WindowsClipboard.NativeFormats())
+            {
+                var query = FixtureDataObject.Format(format, TYMED.TYMED_HGLOBAL);
+                split.GetData(ref query, out var expected);
+                try
+                {
+                    Check(snapshot.TryTransfer(format, expected.unionmember, native),
+                        $"separate equivalent OLE descriptors accepted with {order[0]} first");
+                }
+                finally { Native.ReleaseStgMedium(ref expected); }
+            }
             try
             {
-                clipboard.ReadStaticOleFormats(new FixtureDataObject(format, bytes, both,
+                using var unexpected = clipboard.ReadStaticOleFormats(new FixtureDataObject(format, bytes, both,
                     differingStream: true, descriptors: order));
                 throw new InvalidOperationException("Unequal split media accepted.");
             }
@@ -309,7 +262,7 @@ internal static partial class Program
         {
             try
             {
-                clipboard.ReadStaticOleFormats(new FixtureDataObject(format, bytes, both, getError: error));
+                using var unexpected = clipboard.ReadStaticOleFormats(new FixtureDataObject(format, bytes, both, getError: error));
                 throw new InvalidOperationException("OLE read failure ignored.");
             }
             catch (ClipboardPreservationException ex)
@@ -404,6 +357,95 @@ internal static partial class Program
                 "non-equivalent, indexed or stream-only OLE transfer left untouched");
         }
         GC.KeepAlive(equivalent);
+    }
+
+    private static void VerifyImageSnapshots(nint source, WindowsClipboard clipboard, ClipPayload selected,
+        uint process, Action<OleDataObject> setOle, Action begin, Action restore)
+    {
+        var jxl = Native.RegisterClipboardFormat("image/jxl");
+        foreach (var size in new[] { 31, 4097, 65533, 1048579, 8388608 })
+        {
+            var pixels = new byte[size];
+            new Random(23).NextBytes(pixels);
+            var provider = new FixtureDataObject(jxl, pixels, TYMED.TYMED_HGLOBAL, fixedMemory: true);
+            setOle(provider);
+            var before = GC.GetTotalMemory(true);
+            var startedAt = System.Diagnostics.Stopwatch.StartNew();
+            begin();
+            var delta = GC.GetTotalMemory(false) - before;
+            restore();
+            Console.WriteLine($"JXL size={size} requests={provider.Requests} elapsed={startedAt.ElapsedMilliseconds}ms managedDelta={delta}");
+            Check(ReadNative(source, jxl).AsSpan().SequenceEqual(pixels), "fixed HGLOBAL preserved including final byte");
+        }
+
+        // Force a real same-owner disagreement without changing OLE data.
+        var conflict = new byte[8193];
+        foreach (var length in new[] { conflict.Length, conflict.Length + 1 })
+        {
+            var wrong = new byte[length];
+            if (length == conflict.Length) wrong[length - 1] = 1;
+            var provider = new FixtureDataObject(jxl, conflict, TYMED.TYMED_HGLOBAL);
+            setOle(provider);
+            Retry(() => AddNativeFormat(source, jxl, wrong));
+            var sequence = clipboard.Sequence;
+            var owner = Native.GetClipboardOwner();
+            var reachedPublication = false;
+            var startTime = Native.GetTickCount64();
+            for (var attempt = 0; attempt < 2; attempt++)
+            {
+                try
+                {
+                    var success = clipboard.TryBeginPreservedPaste(selected, process,
+                        () => reachedPublication = true, attempt, startTime);
+                    Check(!success && attempt == 0, "JXL disagreement allows only one fresh read");
+                }
+                catch (ClipboardPreservationException ex)
+                {
+                    var expected = length == conflict.Length ? PreservationFailure.OleNativeMismatch : PreservationFailure.OleNativeLength;
+                    Check(attempt == 1 && ex.Reason == expected && ex.Format == jxl,
+                        $"persistent JXL disagreement classified: {ex.Diagnostic}");
+                }
+                Check(!reachedPublication && !clipboard.PreservationPending && clipboard.Sequence == sequence &&
+                    Native.GetClipboardOwner() == owner && ReadNative(source, jxl).AsSpan().SequenceEqual(wrong),
+                    "conflicting JXL leaves original owner, bytes and generation intact");
+            }
+            Check(provider.Requests == 2, "no unbounded render retries");
+        }
+
+        // Synthetic blue 8x8 JPEG XL image. The first
+        // OLE request is stale, subsequent renders agree with Win32.
+        var blue = Convert.FromBase64String("/wpBBgATiAIAuAC1nyAAABUqo4wbvJzr+fJDh8W0jesMbbVtYQljs70wSEg4atCaTezEYBgnlSQA");
+        var stale = (byte[])blue.Clone();
+        stale[stale.Length - 1] ^= 1;
+        var transient = new FixtureDataObject(jxl, blue, TYMED.TYMED_HGLOBAL, fixedMemory: true, firstRender: stale);
+        setOle(transient);
+        Retry(() => AddNativeFormat(source, jxl, blue));
+        var png = Native.RegisterClipboardFormat("image/png");
+        var pngBytes = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAACXBIWXMAAAABAAAAAQBPJcTWAAAAEElEQVR4nGNgYPiLAw0pCQB38D9B1yccAwAAAABJRU5ErkJggg==");
+        Retry(() => AddNativeFormat(source, png, pngBytes));
+        var start = Native.GetTickCount64();
+        for (var attempt = 0; ; attempt++)
+        {
+            bool ready;
+            try { ready = clipboard.TryBeginPreservedPaste(selected, process, () => true, attempt, start); }
+            catch (ClipboardPreservationException ex)
+            {
+                Console.WriteLine($"JXL transient requests={transient.Requests} {ex.Diagnostic}");
+                throw;
+            }
+            if (ready) break;
+            Check(attempt == 0 && !clipboard.PreservationPending, "JXL single clean retry");
+        }
+        restore();
+        Check(transient.Requests == 2 && ReadNative(source, jxl).SequenceEqual(blue) &&
+            ReadNative(source, png).SequenceEqual(pngBytes), "JXL transient and PNG restored byte for byte");
+        for (var repeat = 0; repeat < 3; repeat++)
+        {
+            begin();
+            restore();
+        }
+        Check(transient.Requests == 2 && ReadNative(source, jxl).SequenceEqual(blue) &&
+            ReadNative(source, png).SequenceEqual(pngBytes), "repeated pastes preserve both images without source rerenders");
     }
 
     // Inspect both actual OLE media independently of the production predicate.
