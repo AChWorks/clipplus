@@ -48,6 +48,17 @@ The quick-paste panel lists only actual global pins, including untitled pins as 
 - **Uninstall:** use Windows Installed Apps (Apps & features on Windows 10). ClipPlus removes its owned installation, task, shortcut and registration; retained history and preferences are not purged.
 - **Interrupted installation:** run the trusted Setup again as the same administrator account. It recovers interrupted installation or rollback before continuing. If recovery reports inconsistent protected state, preserve the indicated transaction directory and correct the reported error before retrying. Do not delete the backup or history manually.
 
+### Repair protected history permissions
+
+If an update and its rollback both fail with task result 1, keep the transaction folder. Run the new **ClipPlus-Setup.exe** interactively under the same account. When Setup asks **Repair ClipPlus history permissions?**, choose **Yes** to remove the extra direct Full Control grant for that account. Setup rechecks the protected folders and affected files before repair. It keeps history, pins, settings and startup privileges in place. Declining or running unattended leaves permissions unchanged. For an unrecognized layout or permissions, keep the data intact and report the error.
+
+[File Explorer can permanently grant access](https://learn.microsoft.com/troubleshoot/windows-server/windows-security/dont-have-permission-access-folder) when you click **Continue** on a protected folder. For Administrator diagnostics, open Windows PowerShell as administrator and run the following command instead. It reads only recent local diagnostic entries.
+
+```powershell
+$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+Get-Content -LiteralPath "$env:ProgramFiles\ClipPlusData\$sid\diagnostics.log" -Tail 20
+```
+
 ## Local data and privacy
 
 | Execution mode | Data directory |

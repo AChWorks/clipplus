@@ -60,6 +60,8 @@ Use the same synthetic 300 pins, 100 recent clips, 10 categories and mixed-scrip
    - Use only the separately compiled fault-test installer or disposable script fixtures in CI, never a release binary. Injected termination tests do not establish physical power-loss or filesystem-corruption behavior.
 8. Verify distinct account shortcut ownership. A foreign-SID fixture alone is not a full two-account interactive desktop test.
 9. Uninstall from Installed Apps: only ClipPlus-owned files, task, shortcut and registration are removed; history/settings remain; native Win+V works again.
+10. On disposable protected data, reproduce an inheritable Full Control grant for the account on both directories. Verify refusal retains the live PID or pending journal. Confirm repair and check effective file permissions, original startup privileges, both histories and settings. Check the actual interactive Yes/No dialog on a Windows client. A fault-harness answer alone does not validate the native dialog.
+11. Prevent both the new and restored task from publishing readiness. Verify the upgrade fails, registration and shortcuts are restored, the journal can finish after a confirmed task failure, and the previous package restarts once the fault is removed.
 
 ### Rolling release and setup regressions
 

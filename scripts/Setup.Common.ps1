@@ -201,8 +201,8 @@ function Register-ClipPlusTask($Context, [switch]$NormalStartup, [bool]$Automati
 
 # Query the actual process token, not the self-reported ready.json fields.
 # Compile the small native interop helper only in the protected install root.
-function Initialize-ProcessTokenReader($Context) {
-    if ('ClipPlusSetup.ProcessTokenReader' -as [type]) { return }
+function Initialize-ProcessTokenReader($Context, [switch]$WithProfileAccess) {
+    if ('ClipPlusSetup.ProcessTokenReader' -as [type] -and (-not $WithProfileAccess -or 'ClipPlusSetup.ProfileAccess' -as [type])) { return }
     Initialize-InstallRoot $Context.Root
     $temp = Join-Path $Context.Root ('.token-reader-' + [Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $temp | Out-Null
@@ -211,6 +211,10 @@ function Initialize-ProcessTokenReader($Context) {
     try {
         $env:TEMP = $temp
         $env:TMP = $temp
+        if ($WithProfileAccess -and -not ('ClipPlusSetup.ProfileAccess' -as [type])) {
+            Add-Type -TypeDefinition ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'ProfileAccess.cs')))
+        }
+        if ('ClipPlusSetup.ProcessTokenReader' -as [type]) { return }
         Add-Type -TypeDefinition @'
 using System;
 using System.ComponentModel;
@@ -297,7 +301,12 @@ namespace ClipPlusSetup {
     } finally {
         $env:TEMP = $oldTemp
         $env:TMP = $oldTmp
-        Remove-Item -LiteralPath $temp -Recurse -Force
+        # CodeDOM can delete a compiler subdirectory between enumeration
+        # and removal. Retry only missing-path races in our private tree.
+        try { Remove-Item -LiteralPath $temp -Recurse -Force }
+        catch [IO.DirectoryNotFoundException], [IO.FileNotFoundException], [System.Management.Automation.ItemNotFoundException] {
+            if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Recurse -Force }
+        }
     }
 }
 
@@ -334,10 +343,13 @@ function Get-ReadyInstance($Context, [DateTime]$Started) {
     }
 }
 
-function Start-ClipPlusAndVerify($Context) {
+function Start-ClipPlusAndVerify($Context, [ref]$RestartResult) {
     $task = Get-OwnedTask $Context
     if ($null -eq $task) { throw 'ClipPlus startup task is missing.' }
     $highest = $task.Principal.RunLevel -eq 'Highest'
+    if ($null -ne $RestartResult) {
+        $before = (Get-ScheduledTaskInfo -TaskName $Context.Task -TaskPath '\').LastRunTime
+    }
     $started = [DateTime]::UtcNow
     Start-ScheduledTask -TaskName $Context.Task -TaskPath '\'
     for ($i = 0; $i -lt 40; $i++) {
@@ -359,6 +371,15 @@ function Start-ClipPlusAndVerify($Context) {
         return
     }
     $taskInfo = Get-ScheduledTaskInfo -TaskName $Context.Task -TaskPath '\'
+    # Only a completed, unsuccessful restart of the restored task may
+    # leave the previous app stopped. Never accept this for activation,
+    # a running/queued task, stale evidence or an unverified live process.
+    if ($null -ne $RestartResult -and $taskInfo.LastRunTime -ne $before -and
+        $taskInfo.LastTaskResult -notin @(0,0x41301,0x41303,0x41325) -and
+        (Get-OwnedTask $Context).State -eq 'Ready' -and @(Get-OwnedProcesses $Context).Count -eq 0) {
+        $RestartResult.Value = $taskInfo.LastTaskResult
+        return
+    }
     throw "ClipPlus did not report readiness. Task result: $($taskInfo.LastTaskResult). Check $($Context.Data) or $($Context.NormalData) diagnostics.log and close any separately running ClipPlus instance."
 }
 

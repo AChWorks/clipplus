@@ -155,14 +155,101 @@ function Assert-ForeignShortcut {
     Assert-NoStagingResidue
 }
 
-function Invoke-RecoveryWizard {
+function Invoke-RecoveryWizard([string]$Mode = 'recover-only') {
     $result = Start-Process -FilePath $faultFile -Wait -PassThru -ArgumentList (
-        "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TestFault=recover-only /LOG=""$faultLog""")
+        "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TestFault=$Mode /LOG=""$faultLog""")
     $content = Get-Content -LiteralPath $faultLog -Raw
     if ($content -notmatch 'Fresh wizard recovery completed; test stops before new installation\.' -or
         (Test-Path -LiteralPath $context.Transaction)) {
         throw "Fresh wizard did not finish recovery (exit $($result.ExitCode))."
     }
+}
+
+# Simulate the explicit Explorer grant on disposable protected data only.
+function Add-ProfileGrant {
+    $rule = [Security.AccessControl.FileSystemAccessRule]::new(
+        [Security.Principal.SecurityIdentifier]::new($context.Sid), 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+    foreach ($path in @((Split-Path -Parent $context.Data), $context.Data)) {
+        $acl = Get-Acl -LiteralPath $path
+        $acl.AddAccessRule($rule)
+        Set-Acl -LiteralPath $path -AclObject $acl
+    }
+}
+
+# Compare the resolved SID. SDDL can abbreviate the built-in account as LA.
+function Test-ProfileGrant([string]$Path) {
+    $acl = Get-Acl -LiteralPath $Path
+    $rules = @($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) |
+        Where-Object { $_.IdentityReference.Value -eq $context.Sid })
+    return $rules.Count -gt 0
+}
+
+function Assert-ProfileGrant([bool]$Expected) {
+    foreach ($path in @((Split-Path -Parent $context.Data), $context.Data, $database)) {
+        if ((Test-ProfileGrant $path) -ne $Expected) { throw "Wrong account grant on $path (expected=$Expected)." }
+    }
+}
+
+function Assert-UnattendedRefusal {
+    $result = Start-Process -FilePath $setupFile -Wait -PassThru -ArgumentList (
+        "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TestFault=confirm-profile /LOG=""$faultLog""")
+    if ($result.ExitCode -eq 0 -or (Get-Content -LiteralPath $faultLog -Raw) -notmatch 'permissions were left unchanged') {
+        throw 'Unattended production Setup did not require consent.'
+    }
+    Assert-ProfileGrant $true
+}
+
+# Add a file after inventory in a disposable copy, interrupt after the
+# directories are clean, then retry using the actual production logic.
+function Test-InterruptedPermissionRepair {
+    $path = Join-Path $context.Data 'diagnostics.log.previous'
+    if (Test-Path -LiteralPath $path) { throw 'Late file fixture already exists.' }
+    $source = Get-Content -LiteralPath (Join-Path $PSScriptRoot '../scripts/ProfileAccess.cs') -Raw
+    $source = $source.Replace('namespace ClipPlusSetup', 'namespace ClipPlusFixture')
+    $source = $source.Replace('if (!repair) return true;', 'if (!repair) return true; File.WriteAllText(Path.Combine(profile, "diagnostics.log.previous"), "fixture");')
+    $source = $source.Replace('var acl = Inspect(handles[i]', 'if (i == 2) throw new IOException("interrupted"); var acl = Inspect(handles[i]')
+    Add-Type -TypeDefinition $source
+    try {
+        $null = [ClipPlusFixture.ProfileAccess]::Check((Split-Path -Parent $context.Data), $context.Sid, $true)
+        throw 'Fixture failed to interrupt repair.'
+    } catch {
+        if ($_.Exception.GetBaseException().Message -ne 'interrupted') { throw }
+    }
+    if ((Test-ProfileGrant $context.Data) -or -not (Test-ProfileGrant $path)) {
+        throw 'Expected clean directory with residual inherited file grant.'
+    }
+    $root = Split-Path -Parent $context.Data
+    if (-not [ClipPlusSetup.ProfileAccess]::Check($root,$context.Sid,$false) -or
+        -not (Test-ProfileGrant $path)) { throw 'Retry must obtain consent again.' }
+    if ([ClipPlusSetup.ProfileAccess]::Check($root,$context.Sid,$true) -or
+        (Test-ProfileGrant $path) -or
+        [IO.File]::ReadAllText($path) -ne 'fixture') { throw 'Retry failed to protect the late file.' }
+    Assert-ProfileGrant $false
+    Remove-Item -LiteralPath $path
+    Write-Host 'PASS: consent required again for inherited residue after interrupted repair, late file protected.'
+}
+
+function Test-LegacyRecovery([string]$Installer) {
+    Add-ProfileGrant
+    Assert-ProfileGrant $true
+    $result = Start-Process -FilePath $Installer -Wait -PassThru -ArgumentList (
+        "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=""$faultLog""")
+    $state = Get-Content -LiteralPath (Join-Path $context.Transaction 'state.json') -Raw | ConvertFrom-Json
+    $taskInfo = Get-ScheduledTaskInfo -TaskName $context.Task -TaskPath '\'
+    if ($result.ExitCode -eq 0 -or $state.phase -ne 'activating' -or -not $state.wasRunning -or
+        $taskInfo.LastTaskResult -ne 1 -or @(Get-OwnedProcesses $context).Count -ne 0 -or
+        -not (Test-Path -LiteralPath (Join-Path $context.Transaction 'failed-app')) -or
+        (Test-Path -LiteralPath (Join-Path $context.Transaction 'previous-app'))) {
+        throw 'Failed to reproduce the previous installer restart failure.'
+    }
+    Write-Host 'PASS: v0.2.10 to v0.2.11 left an activating journal and restored task result 1.'
+    Assert-UnattendedRefusal
+    if (-not (Test-Path -LiteralPath $context.Transaction)) { throw 'Unapproved recovery consumed the journal.' }
+    Invoke-RecoveryWizard 'confirm-profile'
+    Assert-ProfileGrant $false
+    Invoke-RecoveryWizard
+    if ($null -eq (Get-ReadyInstance $context ([datetime]::MinValue))) { throw 'Recovered app is not ready.' }
+    Write-Host 'PASS: declined automatic repair, then recovered v0.2.10 and repeated recovery safely.'
 }
 
 function Invoke-InterruptedWizard {
@@ -175,12 +262,12 @@ function Invoke-InterruptedWizard {
     }
 }
 
-function Invoke-RecoveryInterruption([string]$Boundary) {
+function Invoke-RecoveryInterruption([string]$Boundary, [switch]$Approved) {
     # Modify only disposable copies. The normal setup and Recover action
     # are otherwise identical to the distributed scripts.
     $fixture = Join-Path $fixtureRoot ([Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $fixture | Out-Null
-    foreach ($name in @('Install.ps1','Setup.Common.ps1','Invoke-Setup.ps1','UserShortcut.ps1')) {
+    foreach ($name in @('Install.ps1','Setup.Common.ps1','Invoke-Setup.ps1','UserShortcut.ps1','ProfileAccess.cs')) {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot "../scripts/$name") -Destination $fixture
     }
     $script = Join-Path $fixture 'Install.ps1'
@@ -211,8 +298,9 @@ function Invoke-RecoveryInterruption([string]$Boundary) {
     if ([regex]::Matches($source,[regex]::Escape($anchor)).Count -ne 1) { throw "Recovery fixture anchor changed: $Boundary" }
     $source.Replace($anchor,$replacement) | Set-Content -LiteralPath $script -Encoding utf8BOM
     $powershell = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::System)) 'WindowsPowerShell/v1.0/powershell.exe'
+    $consent = if ($Approved) { ' -RepairProfile' } else { '' }
     $result = Start-Process -FilePath $powershell -Wait -PassThru -ArgumentList (
-        "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""$fixture\Invoke-Setup.ps1"" -Action Recover -ExpectedSid ""$($context.Sid)""")
+        "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""$fixture\Invoke-Setup.ps1"" -Action Recover -ExpectedSid ""$($context.Sid)""$consent")
     if ($result.ExitCode -ne 73 -or -not (Test-Path -LiteralPath $context.Transaction)) {
         $errorPath = Join-Path $fixture 'setup-error.txt'
         if (Test-Path -LiteralPath $errorPath) { Get-Content -LiteralPath $errorPath | Write-Host }
@@ -260,9 +348,13 @@ function Invoke-InterruptedRollback([bool]$HadPrevious) {
             throw 'Rollback interruption did not leave the restored previous package intact.'
         }
         Write-Host 'PASS: repeated recovery interrupted after restoring the previous package.'
+        if ($null -ne (Get-OwnedTask $context)) { throw 'Unexpected live task before recovery.' }
+        Add-ProfileGrant
+        Assert-UnattendedRefusal
     }
 
-    Invoke-RecoveryInterruption 'during-cleanup'
+    Invoke-RecoveryInterruption 'during-cleanup' -Approved:$HadPrevious
+    if ($HadPrevious) { Assert-ProfileGrant $false }
     if ((Get-Content -LiteralPath $journal -Raw | ConvertFrom-Json).phase -ne 'rolled-back' -or
         -not (Test-Path -LiteralPath $discard -PathType Container) -or
         (Test-Path -LiteralPath $marker) -or
@@ -288,7 +380,7 @@ function Invoke-ScriptFixture([string]$Fault) {
     $app = Join-Path $fixture 'app'
     New-Item -ItemType Directory -Path $app -Force | Out-Null
     $exe = Join-Path $app 'ClipPlus.exe'
-    foreach ($name in @('Install.ps1','Setup.Common.ps1','Invoke-Setup.ps1','UserShortcut.ps1')) {
+    foreach ($name in @('Install.ps1','Setup.Common.ps1','Invoke-Setup.ps1','UserShortcut.ps1','ProfileAccess.cs')) {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot "../scripts/$name") -Destination $fixture
     }
     Copy-Item -LiteralPath $portableFile -Destination $exe
@@ -404,6 +496,14 @@ function Invoke-ScriptFixture([string]$Fault) {
         }
         Assert-ForeignShortcut
         Write-Host "PASS: actual shortcut helper interruption ($Fault, previous=$($state.hadApp)) recovered twice without owned shortcut residue or unrelated resource changes."
+    } elseif ($Fault -eq 'both-launches-fail') {
+        $message = Get-Content -LiteralPath (Join-Path $fixture 'setup-error.txt') -Raw
+        if ($result.ExitCode -eq 0 -or $message -notmatch 'Previous installation restored but ClipPlus could not restart' -or
+            $message -match 'Rollback also failed' -or (Test-Path -LiteralPath $context.Transaction) -or
+            @(Get-OwnedProcesses $context).Count -ne 0) {
+            throw "Candidate failed to distinguish restored resources from a failed restart: $message"
+        }
+        Write-Host 'PASS: activation failed and previous app could not restart, rollback completed without a pending transaction.'
     } elseif ($Fault -in @('before-journal','after-move')) {
         if ($result.ExitCode -ne 73 -or -not (Test-Path -LiteralPath $context.Transaction)) {
             throw "Abrupt $Fault fixture did not leave the expected journal boundary (exit $($result.ExitCode))."
@@ -650,13 +750,17 @@ try {
             $oldAppMarker = Join-Path $context.Install 'previous-package-smoke.txt'
             Set-Content -LiteralPath $oldAppMarker -Value 'only in previous package'
             $oldTaskXml = Export-ScheduledTask -TaskName $context.Task -TaskPath '\'
-            foreach ($fault in @('after-activation','cancel-install','after-move','interrupt-wizard','interrupt-rollback','corrupt-payload','missing-framework','activation-failure')) {
+            foreach ($fault in @('after-activation','cancel-install','after-move','interrupt-wizard','interrupt-rollback','corrupt-payload','missing-framework','activation-failure','both-launches-fail')) {
                 if ($fault -eq 'interrupt-wizard') {
                     Invoke-InterruptedWizard
                     Invoke-RecoveryWizard
                     Write-Host 'PASS: new wizard recovered abrupt termination before final commit.'
                 } elseif ($fault -eq 'interrupt-rollback') {
                     Invoke-InterruptedRollback $true
+                } elseif ($fault -eq 'both-launches-fail') {
+                    $lock = [IO.File]::Open($readyPath, 'Open', 'Read', 'Read')
+                    try { Invoke-ScriptFixture $fault } finally { $lock.Dispose() }
+                    Start-ClipPlusAndVerify $context
                 } elseif ($fault -in @('after-activation','cancel-install')) { Invoke-FailedWizard $fault }
                 else { Invoke-ScriptFixture $fault }
                 Assert-ForeignShortcut
@@ -675,6 +779,17 @@ try {
             }
             Write-Host 'PASS: failed/canceled upgrades restored previous app, task, registration and real pinned history.'
 
+            $previousPid = (Get-ReadyInstance $context ([datetime]::MinValue)).pid
+            Add-ProfileGrant
+            Assert-UnattendedRefusal
+            if ((Get-ReadyInstance $context ([datetime]::MinValue)).pid -ne $previousPid -or
+                (Test-Path -LiteralPath $context.Transaction)) { throw 'Consent check interrupted the running app.' }
+            Add-Type -Path (Join-Path $PSScriptRoot '../scripts/ProfileAccess.cs')
+            Test-InterruptedPermissionRepair
+            Add-ProfileGrant
+            Invoke-Wizard $faultFile "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TestFault=confirm-install /LOG=""$faultLog"""
+            Assert-ProfileGrant $false
+            Write-Host 'PASS: current upgrade refused before stop, confirmed repair preserved history and restarted.'
             Install-Wizard
             $null = Read-Registration
             if ((Snapshot-History) -ne $historyBefore) { throw 'Update changed pinned clip, original payload or settings.' }
@@ -812,6 +927,10 @@ try {
             $oldUninstallerHash = (Get-FileHash -LiteralPath (Read-Registration) -Algorithm SHA256).Hash
             Start-ClipPlusAndVerify $context
             Assert-UnchangedProfiles $adminBefore $normalBefore "Released $($release.Version) startup"
+            if ($release.Version -eq 'v0.2.10' -and 'v0.2.11' -in $selectedReleases.Version) {
+                Test-LegacyRecovery (Join-Path $FixtureDirectory 'v0.2.11/ClipPlus-Setup.exe')
+                Assert-UnchangedProfiles $adminBefore $normalBefore 'Legacy recovery with permission repair'
+            }
             Invoke-FailedWizard 'after-activation' ''
             Assert-UnchangedProfiles $adminBefore $normalBefore "Released $($release.Version) rollback"
             if ((Get-FileHash -LiteralPath $context.Exe -Algorithm SHA256).Hash -ne $release.ExeHash -or
@@ -853,6 +972,13 @@ try {
     Write-Host "PASS: completed lifecycle suite $Suite"
 
 } catch {
+    # Synthetic ACLs only. Keep account identifiers out of the trace.
+    if (Test-Path -LiteralPath $context.Data) {
+        foreach ($item in @((Get-Item -LiteralPath $context.Data)) + @(Get-ChildItem -LiteralPath $context.Data -File)) {
+            $descriptor = (Get-Acl -LiteralPath $item.FullName).GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]'Owner,Access')
+            Write-Host ("Profile ACL " + $item.Extension + " " + $descriptor.Replace($context.Sid, 'ACCOUNT'))
+        }
+    }
     foreach ($file in @($log, $uninstallLog, $faultLog, (Join-Path $context.Data 'diagnostics.log'), (Join-Path $context.NormalData 'diagnostics.log'))) {
         if (Test-Path -LiteralPath $file) { Get-Content -LiteralPath $file -Tail 80 | Write-Host }
     }

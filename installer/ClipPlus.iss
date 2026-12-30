@@ -56,6 +56,7 @@ Name: "elevated"; Description: "Use administrator privileges for startup and Sta
 [Files]
 Source: "{#PayloadDir}\Setup.Common.ps1"; Flags: dontcopy
 Source: "{#PayloadDir}\Invoke-Setup.ps1"; Flags: dontcopy
+Source: "{#PayloadDir}\ProfileAccess.cs"; Flags: dontcopy
 Source: "{#PayloadDir}\Install.ps1"; Flags: dontcopy
 Source: "{#PayloadDir}\Uninstall.ps1"; Flags: dontcopy
 Source: "{#PayloadDir}\UserShortcut.ps1"; Flags: dontcopy
@@ -103,24 +104,60 @@ begin
   Result := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
 end;
 
+function ConfirmProfileRepair: Boolean;
+begin
+#ifdef FaultHarness
+  if (ExpandConstant('{param:TestFault|}') = 'confirm-profile') or
+     (ExpandConstant('{param:TestFault|}') = 'confirm-install') then begin
+    Result := True;
+    exit;
+  end;
+#endif
+  Result := False;
+  if WizardSilent then exit;
+  Result := MsgBox('Repair ClipPlus history permissions?' + #13#10#13#10 +
+    'Your Windows account has extra Full Control access to protected ClipPlus data. Administrator startup cannot continue safely.' + #13#10#13#10 +
+    'Remove only this extra access? Your history, pins and settings will stay in place. Opening the protected data folder will require administrator privileges.',
+    mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
+end;
+
 function RunAction(const Dir, Action, Extra: String): String;
 var
   Code: Integer;
   ErrorText: AnsiString;
+  Args, Details: String;
+  LineEnd: Integer;
 begin
   Result := '';
-  if not Exec(PowerShellPath, '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' +
-      Dir + '\Invoke-Setup.ps1" -Action ' + Action + ' ' + Extra,
-      Dir, SW_HIDE, ewWaitUntilTerminated, Code) then
+  Args := '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' +
+      Dir + '\Invoke-Setup.ps1" -Action ' + Action + ' ' + Extra;
+  if not Exec(PowerShellPath, Args, Dir, SW_HIDE, ewWaitUntilTerminated, Code) then
   begin
     Result := 'Could not start Windows PowerShell: ' + SysErrorMessage(Code);
     exit;
   end;
+  if (Code = 42) and ((Action = 'Install') or (Action = 'Recover')) then begin
+    if not ConfirmProfileRepair then begin
+      Result := 'Protected history permissions were left unchanged. Run Setup interactively and approve the repair to continue.';
+      Log(Result);
+      exit;
+    end;
+    Log('Protected profile repair approved. Rechecking permissions.');
+    if not Exec(PowerShellPath, Args + ' -RepairProfile', Dir, SW_HIDE, ewWaitUntilTerminated, Code) then begin
+      Result := 'Could not start Windows PowerShell: ' + SysErrorMessage(Code);
+      exit;
+    end;
+  end;
   if Code <> 0 then
   begin
     Result := 'ClipPlus setup failed (exit code ' + IntToStr(Code) + ').';
-    if LoadStringFromFile(Dir + '\setup-error.txt', ErrorText) then
-      Result := Result + #13#10 + UTF8Decode(ErrorText);
+    if LoadStringFromFile(Dir + '\setup-error.txt', ErrorText) then begin
+      Details := UTF8Decode(ErrorText);
+      Log(Details);
+      LineEnd := Pos(#13#10, Details);
+      if LineEnd > 1 then Details := Copy(Details, 1, LineEnd - 1);
+      if Details <> '' then Result := Details;
+    end;
   end;
 end;
 
@@ -157,6 +194,7 @@ var
   I: Integer;
   Arg: String;
 begin
+  ExtractTemporaryFile('ProfileAccess.cs');
   ExtractTemporaryFile('Install.ps1');
   Error := RunAction(ExpandConstant('{tmp}'), 'Recover', '-ExpectedSid "' + CurrentSid + '"');
   if Error <> '' then begin
@@ -164,7 +202,8 @@ begin
     Abort;
   end;
 #ifdef FaultHarness
-  if ExpandConstant('{param:TestFault|}') = 'recover-only' then begin
+  if (ExpandConstant('{param:TestFault|}') = 'recover-only') or
+     (ExpandConstant('{param:TestFault|}') = 'confirm-profile') then begin
     Log('Fresh wizard recovery completed; test stops before new installation.');
     Abort;
   end;

@@ -3,9 +3,23 @@
 [CmdletBinding()]
 param(
     [ValidateSet('Prepare','Commit','Rollback','Recover')][string]$Phase = 'Prepare',
-    [ValidateSet('Preserve','Highest','Limited')][string]$StartupMode = 'Preserve'
+    [ValidateSet('Preserve','Highest','Limited')][string]$StartupMode = 'Preserve',
+    [switch]$RepairProfile
 )
 . (Join-Path $PSScriptRoot 'Setup.Common.ps1')
+
+# Exit 42 asks the graphical wizard for consent. Its next invocation
+# validates the complete profile again under the setup lock.
+function Confirm-ProfileAccess($Context, [string]$Level) {
+    Initialize-ProcessTokenReader $Context -WithProfileAccess
+    if ($Level -eq 'Limited' -and [ClipPlusSetup.ProcessTokenReader]::Read($PID).ElevationType -ne 1) { return }
+    try {
+        $needsRepair = [ClipPlusSetup.ProfileAccess]::Check((Split-Path -Parent $Context.Data), $Context.Sid, $RepairProfile.IsPresent)
+    } catch {
+        throw "Cannot verify protected ClipPlusData. $($_.Exception.GetBaseException().Message)"
+    }
+    if ($needsRepair) { exit 42 }
+}
 
 function Get-PackageHash([string]$Path) {
     $stream = [IO.File]::OpenRead($Path)
@@ -295,7 +309,6 @@ function Undo-Activation($Context, $State) {
     if ($State.hadTask) {
         $xml = Get-Content -LiteralPath (Join-Path $Context.Transaction 'previous-task.xml') -Raw
         Register-ScheduledTask -TaskName $Context.Task -TaskPath '\' -Xml $xml -Force | Out-Null
-        if ($State.wasRunning) { Start-ClipPlusAndVerify $Context }
     }
 }
 
@@ -306,12 +319,40 @@ function Undo-Transaction($Context, $State) {
         Remove-ShortcutHelperTask $Context
         Undo-Activation $Context $State
         Restore-Registration $Context $State
+        # Finish all durable repairs before trying to resume the old app.
+        # A shared startup fault must not prevent the next repair wizard.
+        if ($State.hadTask -and $State.wasRunning) {
+            Start-ClipPlusAndVerify $Context -RestartResult ([ref]$script:restartResult)
+        }
         $State.phase = 'rolled-back'
         Write-TransactionState $Context $State
     }
     # Preparing never changes live resources. A terminal rolled-back journal
     # also needs only cleanup, even after an interruption during cleanup.
     Remove-Transaction $Context
+}
+
+# The live task can be the new task or absent after interrupted rollback.
+# Recovery will resume the saved task, whose default RunLevel is LeastPrivilege.
+function Get-SavedStartupLevel($Context) {
+    $xml = New-Object System.Xml.XmlDocument
+    $xml.XmlResolver = $null
+    $settings = [System.Xml.XmlReaderSettings]::new()
+    $settings.DtdProcessing = [System.Xml.DtdProcessing]::Prohibit
+    $reader = [System.Xml.XmlReader]::Create((Join-Path $Context.Transaction 'previous-task.xml'), $settings)
+    try { $xml.Load($reader) } finally { $reader.Dispose() }
+    $ns = [System.Xml.XmlNamespaceManager]::new($xml.NameTable)
+    $ns.AddNamespace('t', 'http://schemas.microsoft.com/windows/2004/02/mit/task')
+    $principals = $xml.SelectNodes('/t:Task/t:Principals/t:Principal', $ns)
+    if ($principals.Count -ne 1) { throw 'Unexpected saved startup principal.' }
+    $user = $principals[0].SelectSingleNode('t:UserId', $ns)
+    if ($null -eq $user -or (ConvertTo-AccountSid $user.InnerText) -ne $Context.Sid) {
+        throw 'Saved startup principal does not match this account.'
+    }
+    $level = $principals[0].SelectSingleNode('t:RunLevel', $ns)
+    if ($null -eq $level -or $level.InnerText -eq 'LeastPrivilege') { return 'Limited' }
+    if ($level.InnerText -eq 'HighestAvailable') { return 'Highest' }
+    throw 'Unexpected saved startup privileges.'
 }
 
 function Recover-Transaction($Context) {
@@ -336,11 +377,17 @@ function Recover-Transaction($Context) {
         Write-Host 'Completed cleanup of committed setup.'
         return
     }
+    if ($Phase -eq 'Recover' -and $state.phase -eq 'activating' -and $state.hadTask -and $state.wasRunning) {
+        Assert-RecoverySnapshots $Context $state
+        $null = Get-OwnedTask $Context
+        Confirm-ProfileAccess $Context (Get-SavedStartupLevel $Context)
+    }
     $phase = $state.phase
     Undo-Transaction $Context $state
     Write-Host "Recovered interrupted setup ($phase). Previous installation and clipboard data preserved."
 }
 
+$script:restartResult = $null
 $context = Get-ClipPlusContext
 $mutex = Enter-SetupLock $context
 try {
@@ -351,6 +398,9 @@ try {
         Initialize-InstallRoot $context.Root
         try { Recover-Transaction $context }
         catch { throw "Setup recovery failed: $_. Preserve $($context.Transaction) and retry with a trusted installer after correcting the reported error." }
+        if ($null -ne $script:restartResult) {
+            Write-Warning "Previous installation restored but ClipPlus could not restart (task result $script:restartResult)."
+        }
         return
     }
     if ($Phase -ne 'Prepare') {
@@ -365,6 +415,9 @@ try {
         }
         if ($Phase -eq 'Rollback') {
             Undo-Transaction $context $state
+            if ($null -ne $script:restartResult) {
+                throw "Previous installation restored but ClipPlus could not restart (task result $script:restartResult)."
+            }
         } else {
             if ($state.phase -ne 'activating' -or -not (Assert-Registration $context) -or
                 $null -eq (Get-OwnedTask $context) -or
@@ -402,6 +455,7 @@ try {
     if ((Test-Path -LiteralPath $context.LegacyShortcut) -and -not $hadLegacyShortcut) {
         Write-Warning 'An unrelated common Programs shortcut will be left unchanged.'
     }
+    Confirm-ProfileAccess $context $level
     $state = [pscustomobject]@{
         product = 'AChWorks.ClipPlus'
         sid = $context.Sid
@@ -469,6 +523,9 @@ try {
             else { Remove-Transaction $context }
         } catch {
             throw "Install failed: $failure. Rollback also failed: $_. Preserve $($context.Transaction) for recovery."
+        }
+        if ($null -ne $script:restartResult) {
+            throw "Install failed: $failure Previous installation restored but ClipPlus could not restart (task result $script:restartResult)."
         }
         throw $failure
     }

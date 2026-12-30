@@ -137,7 +137,7 @@ def input_checks(path, *, evidence=False):
         return impact({"installer", "upgrades", "syntax"})
     if path == "scripts/Build-Package.ps1" or path.startswith("installer/"):
         return impact({"package", "installer", "upgrades", "syntax"})
-    if path in {"scripts/Install.ps1", "scripts/Uninstall.ps1", "scripts/Invoke-Setup.ps1"}:
+    if path in {"scripts/ProfileAccess.cs", "scripts/Install.ps1", "scripts/Uninstall.ps1", "scripts/Invoke-Setup.ps1"}:
         return impact({"installer", "upgrades", "syntax"})
     if path in {"scripts/Setup.Common.ps1", "scripts/UserShortcut.ps1"}:
         return impact(INSTALL)
