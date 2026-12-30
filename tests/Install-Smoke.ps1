@@ -968,6 +968,13 @@ try {
     Write-Host "PASS: completed lifecycle suite $Suite"
 
 } catch {
+    # Synthetic ACLs only. Keep account identifiers out of the trace.
+    if (Test-Path -LiteralPath $context.Data) {
+        foreach ($item in @((Get-Item -LiteralPath $context.Data)) + @(Get-ChildItem -LiteralPath $context.Data -File)) {
+            $descriptor = (Get-Acl -LiteralPath $item.FullName).GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]'Owner,Access')
+            Write-Host ("Profile ACL " + $item.Extension + " " + $descriptor.Replace($context.Sid, 'ACCOUNT'))
+        }
+    }
     foreach ($file in @($log, $uninstallLog, $faultLog, (Join-Path $context.Data 'diagnostics.log'), (Join-Path $context.NormalData 'diagnostics.log'))) {
         if (Test-Path -LiteralPath $file) { Get-Content -LiteralPath $file -Tail 80 | Write-Host }
     }

@@ -45,8 +45,8 @@ namespace ClipPlusSetup
         static extern int SetSecurityInfo(SafeFileHandle handle, uint kind, uint fields, IntPtr owner,
             IntPtr group, byte[] dacl, IntPtr sacl);
 
-        static Exception Unexpected() {
-            return new InvalidOperationException("Unexpected ClipPlusData permissions or file layout. Keep the data intact and review it with an administrator.");
+        static Exception Unexpected(string reason) {
+            return new InvalidOperationException("Cannot safely repair ClipPlusData (" + reason + "). Keep the data intact and review it with an administrator.");
         }
 
         // Pin each object without following links or allowing replacement.
@@ -67,7 +67,7 @@ namespace ClipPlusSetup
             if (!GetFileInformationByHandle(handle, out info)) throw new Win32Exception(Marshal.GetLastWin32Error());
             if ((info.Attributes & FileAttributes.ReparsePoint) != 0 ||
                 ((info.Attributes & FileAttributes.Directory) != 0) != directory ||
-                (!directory && info.Links != 1)) throw Unexpected();
+                (!directory && info.Links != 1)) throw Unexpected("link or wrong object type");
             return handle;
         }
 
@@ -87,20 +87,26 @@ namespace ClipPlusSetup
         static byte[] Inspect(SafeFileHandle handle, string sid, bool directory) {
             var sd = Read(handle);
             var acl = sd.DiscretionaryAcl;
+            bool isProtected = (sd.ControlFlags & ControlFlags.DiscretionaryAclProtected) != 0;
             if (acl == null || (sd.Owner.Value != "S-1-5-32-544" && (directory || sd.Owner.Value != sid)) ||
-                ((sd.ControlFlags & ControlFlags.DiscretionaryAclProtected) != 0) != directory) throw Unexpected();
+                (directory && !isProtected)) throw Unexpected("unexpected owner or inheritance");
             int remove = -1;
             var seen = new HashSet<string>();
             for (int i = 0; i < acl.Count; i++) {
                 var ace = acl[i] as CommonAce;
                 if (ace == null || ace.AceType != AceType.AccessAllowed ||
-                    ace.AceFlags != (directory ? Propagate : AceFlags.Inherited)) throw Unexpected();
+                    (directory ? ace.AceFlags != Propagate : (ace.AceFlags & ~AceFlags.Inherited) != 0)) throw Unexpected("unexpected access entry");
                 string id = ace.SecurityIdentifier.Value;
-                if (!seen.Add(id) || ace.AccessMask != (id == "S-1-3-4" ? OwnerMask : Full)) throw Unexpected();
-                if (id == sid) remove = i;
-                else if (id != "S-1-3-4" && id != "S-1-5-18" && id != "S-1-5-32-544") throw Unexpected();
+                // Replaced files can carry equivalent direct and inherited
+                // System, Administrators and Owner Rights entries. Keep both.
+                if ((!seen.Add(id) && (directory || id == sid)) || ace.AccessMask != (id == "S-1-3-4" ? OwnerMask : Full)) throw Unexpected("unexpected access mask or duplicate entry");
+                if (id == sid) {
+                    if (!directory && (isProtected || !ace.IsInherited)) throw Unexpected("explicit file grant");
+                    remove = i;
+                }
+                else if (id != "S-1-3-4" && id != "S-1-5-18" && id != "S-1-5-32-544") throw Unexpected("unrecognized principal");
             }
-            if (!seen.Contains("S-1-3-4") || !seen.Contains("S-1-5-18") || !seen.Contains("S-1-5-32-544")) throw Unexpected();
+            if (!seen.Contains("S-1-3-4") || !seen.Contains("S-1-5-18") || !seen.Contains("S-1-5-32-544")) throw Unexpected("missing protected access entry");
             if (remove < 0) return null;
             acl.RemoveAce(remove);
             byte[] result = new byte[acl.BinaryLength];
@@ -114,7 +120,7 @@ namespace ClipPlusSetup
             // A running app may create a file between enumeration and removal
             // of directory grants. Reopen the sealed tree to catch that file.
             // A crash at either step is also recoverable on the next check.
-            if (InspectTree(root, sid, true) && InspectTree(root, sid, false)) throw Unexpected();
+            if (InspectTree(root, sid, true) && InspectTree(root, sid, false)) throw Unexpected("profile changed during repair");
             return false;
         }
 
@@ -135,7 +141,7 @@ namespace ClipPlusSetup
                     }
                 }
                 if (!needed) return false;
-                if (unknown) throw Unexpected();
+                if (unknown) throw Unexpected("unrecognized file");
                 if (!repair) return true;
                 // Remove the source of inheritance first. Recheck each
                 // pinned object before writing just its DACL.
@@ -146,7 +152,7 @@ namespace ClipPlusSetup
                     if (error != 0) throw new Win32Exception(error);
                 }
                 for (int i = 0; i < handles.Count; i++)
-                    if (Inspect(handles[i], sid, i < 2) != null) throw Unexpected();
+                    if (Inspect(handles[i], sid, i < 2) != null) throw Unexpected("unconfirmed change");
                 return true;
             } finally {
                 foreach (var handle in handles) handle.Dispose();
