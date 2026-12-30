@@ -328,15 +328,18 @@ internal static partial class InstalledFlow
 
         // Cross-process OLE, using the actual pinned-panel click and
         // installed retry loop, without reading the temporary selection.
-        editor.Clear();
-        var verifyImage = Program.PublishTransientImage(hwnd);
-        PointerClick(QuickRequire(popup, "Paste: " + title));
-        Wait(() => editor.Text == original && Native.GetForegroundWindow() == hwnd &&
-            Native.IsClipboardFormatAvailable(Native.RegisterClipboardFormat("image/jxl")),
-            "one pinned click pastes once and restores the previous image");
-        verifyImage();
-        Pump(TimeSpan.FromMilliseconds(200));
-        if (editor.Text != original) throw new InvalidOperationException("Duplicate image-retry paste.");
+        foreach (var persistent in new[] { false, true })
+        {
+            editor.Clear();
+            var verifyImage = Program.PublishDivergentImage(hwnd, persistent);
+            PointerClick(QuickRequire(popup, "Paste: " + title));
+            Wait(() => editor.Text == original && Native.GetForegroundWindow() == hwnd &&
+                Native.IsClipboardFormatAvailable(Native.RegisterClipboardFormat("image/jxl")),
+                $"one pinned click pastes once and restores the previous image, persistent={persistent}");
+            verifyImage();
+            Pump(TimeSpan.FromMilliseconds(200));
+            if (editor.Text != original) throw new InvalidOperationException("Duplicate image-retry paste.");
+        }
         MeasureImagePastes(popup, hwnd, editor, original, title);
         clipboard.Restore(ClipPayload.FromText(unrelated));
         WaitForNativeClipboard(hwnd, unrelated);
