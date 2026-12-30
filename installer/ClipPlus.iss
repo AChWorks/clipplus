@@ -116,7 +116,7 @@ begin
   Result := False;
   if WizardSilent then exit;
   Result := MsgBox('Repair ClipPlus history permissions?' + #13#10#13#10 +
-    'Your Windows account has direct Full Control of protected ClipPlus data. Administrator startup cannot continue safely.' + #13#10#13#10 +
+    'Your Windows account has extra Full Control access to protected ClipPlus data. Administrator startup cannot continue safely.' + #13#10#13#10 +
     'Remove only this extra access? Your history, pins and settings will stay in place. Opening the protected data folder will require administrator privileges.',
     mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
 end;

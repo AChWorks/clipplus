@@ -301,7 +301,12 @@ namespace ClipPlusSetup {
     } finally {
         $env:TEMP = $oldTemp
         $env:TMP = $oldTmp
-        Remove-Item -LiteralPath $temp -Recurse -Force
+        # CodeDOM can delete a compiler subdirectory between enumeration
+        # and removal. Retry only missing-path races in our private tree.
+        try { Remove-Item -LiteralPath $temp -Recurse -Force }
+        catch [IO.DirectoryNotFoundException], [IO.FileNotFoundException], [System.Management.Automation.ItemNotFoundException] {
+            if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Recurse -Force }
+        }
     }
 }
 
