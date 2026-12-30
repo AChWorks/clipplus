@@ -31,7 +31,7 @@ class ScopeTests(unittest.TestCase):
         self.assertEqual({key for key, value in result.items() if value}, {"core"})
 
     def test_native_test_only(self):
-        for path, suite in (("Program.PreservationMedia.cs", "clipboard"), ("Program.Clipboard.cs", "clipboard"), ("Program.Width.cs", "ui"), ("Program.UI.cs", "ui"), ("Program.Notices.cs", "notices")):
+        for path, suite in (("Program.Clipboard.cs", "clipboard"), ("Program.Width.cs", "ui"), ("Program.UI.cs", "ui"), ("Program.Notices.cs", "notices")):
             with self.subTest(path=path):
                 result = ci.plan(["tests/ClipPlus.WindowsSmoke/" + path])
                 self.assertEqual(result["native"], suite)
@@ -40,6 +40,14 @@ class ScopeTests(unittest.TestCase):
                 self.assertFalse(result["fault"])
                 self.assertFalse(result["core"])
                 self.assertEqual(result["lifecycle"], [])
+
+    def test_image_fixture_consumers(self):
+        for name in ("Program.Preservation.cs", "Program.PreservationMedia.cs"):
+            path = "tests/ClipPlus.WindowsSmoke/" + name
+            result = ci.plan([path])
+            self.assertEqual(result["native"], "clipboard")
+            self.assertEqual(result["lifecycle"], ["runtime"])
+            self.assertTrue({"clipboard", "runtime", "installer"} <= ci.input_checks(path, evidence=True))
 
     def test_presentation_change_uses_packaged_runtime_not_installer_faults(self):
         result = ci.plan(["src/ClipPlus/PopupWindow.xaml"])

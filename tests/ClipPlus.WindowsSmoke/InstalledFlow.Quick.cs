@@ -157,6 +157,50 @@ internal static partial class InstalledFlow
         Wait(() => Native.GetForegroundWindow() == handle && editor.IsKeyboardFocused, "external target activated");
     }
 
+    private static void MeasureImagePastes(nint popup, nint target, TextBox editor, string text, string title)
+    {
+        Native.GetWindowThreadProcessId(popup, out var pid);
+        using var app = Process.GetProcessById(checked((int)pid));
+        var fixture = Program.PublishLargeImages(target);
+        var jxl = Native.RegisterClipboardFormat("image/jxl");
+        var requests = fixture.Requests();
+        var idle = app.TotalProcessorTime;
+        Pump(TimeSpan.FromSeconds(2));
+        app.Refresh();
+        Console.WriteLine($"JXL installed idle 2s: cpu={(app.TotalProcessorTime - idle).TotalMilliseconds:F1}ms " +
+            $"requests={fixture.Requests() - requests} private={app.PrivateMemorySize64} peakCommit={app.PeakPagedMemorySize64}");
+        if (fixture.Requests() != requests) throw new InvalidOperationException("Unexpected image rendering while idle.");
+        for (var i = 0; i < 3; i++)
+        {
+            editor.Clear();
+            var rect = QuickRequire(popup, "Paste: " + title).Current.BoundingRectangle;
+            if (rect.IsEmpty || !Native.SetCursorPos((int)(rect.Left + rect.Width / 2), (int)(rect.Top + rect.Height / 2)))
+                throw new InvalidOperationException("Cannot reach image test pin.");
+            Pump(TimeSpan.FromMilliseconds(80));
+            SendMouse(0x0002);
+            Pump(TimeSpan.FromMilliseconds(80));
+            app.Refresh();
+            var cpu = app.TotalProcessorTime;
+            var timer = Stopwatch.StartNew();
+            SendMouse(0x0004);
+            // Observe delivery and original format availability. Never open
+            // the temporary clipboard while the target may be reading it.
+            while (timer.ElapsedMilliseconds < 5000 &&
+                (editor.Text != text || !Native.IsClipboardFormatAvailable(jxl)))
+                Pump(TimeSpan.FromMilliseconds(10));
+            timer.Stop();
+            app.Refresh();
+            Console.WriteLine($"JXL installed pin={i + 1} releaseToRestore={timer.ElapsedMilliseconds}ms " +
+                $"cpu={(app.TotalProcessorTime - cpu).TotalMilliseconds:F1}ms private={app.PrivateMemorySize64} " +
+                $"peakCommit={app.PeakPagedMemorySize64} peakWorkingSet={app.PeakWorkingSet64} requests={fixture.Requests()}");
+            if (editor.Text != text || Native.GetForegroundWindow() != target || !Native.IsClipboardFormatAvailable(jxl))
+                throw new InvalidOperationException("Image paste or recovery failed.");
+            if (i > 0 && fixture.Requests() != requests) throw new InvalidOperationException("Repeated source conversion.");
+            requests = fixture.Requests();
+            fixture.Verify();
+        }
+    }
+
     private static void VerifyQuickPanel(nint popup, Window target, TextBox editor, string database,
         string settings, string original, Shortcut shortcut)
     {
@@ -280,6 +324,21 @@ internal static partial class InstalledFlow
             throw;
         }
 
+        WaitForNativeClipboard(hwnd, unrelated);
+
+        // Cross-process OLE, using the actual pinned-panel click and
+        // installed retry loop, without reading the temporary selection.
+        editor.Clear();
+        var verifyImage = Program.PublishTransientImage(hwnd);
+        PointerClick(QuickRequire(popup, "Paste: " + title));
+        Wait(() => editor.Text == original && Native.GetForegroundWindow() == hwnd &&
+            Native.IsClipboardFormatAvailable(Native.RegisterClipboardFormat("image/jxl")),
+            "one pinned click pastes once and restores the previous image");
+        verifyImage();
+        Pump(TimeSpan.FromMilliseconds(200));
+        if (editor.Text != original) throw new InvalidOperationException("Duplicate image-retry paste.");
+        MeasureImagePastes(popup, hwnd, editor, original, title);
+        clipboard.Restore(ClipPayload.FromText(unrelated));
         WaitForNativeClipboard(hwnd, unrelated);
 
         // A second independently running editor process exercises both HWND
