@@ -176,12 +176,17 @@ function Add-ProfileGrant {
     }
 }
 
+# Compare the resolved SID. SDDL can abbreviate the built-in account as LA.
+function Test-ProfileGrant([string]$Path) {
+    $acl = Get-Acl -LiteralPath $Path
+    $rules = @($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) |
+        Where-Object { $_.IdentityReference.Value -eq $context.Sid })
+    return $rules.Count -gt 0
+}
+
 function Assert-ProfileGrant([bool]$Expected) {
     foreach ($path in @((Split-Path -Parent $context.Data), $context.Data, $database)) {
-        $acl = Get-Acl -LiteralPath $path
-        $rules = @($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) |
-            Where-Object { $_.IdentityReference.Value -eq $context.Sid })
-        if (($rules.Count -gt 0) -ne $Expected) { throw "Wrong account grant on $path (expected=$Expected)." }
+        if ((Test-ProfileGrant $path) -ne $Expected) { throw "Wrong account grant on $path (expected=$Expected)." }
     }
 }
 
@@ -210,15 +215,14 @@ function Test-InterruptedPermissionRepair {
     } catch {
         if ($_.Exception.GetBaseException().Message -ne 'interrupted') { throw }
     }
-    $folder = Get-Acl -LiteralPath $context.Data
-    if ($folder.GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access).Contains($context.Sid) -or -not (Get-Acl -LiteralPath $path).GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access).Contains($context.Sid)) {
+    if ((Test-ProfileGrant $context.Data) -or -not (Test-ProfileGrant $path)) {
         throw 'Expected clean directory with residual inherited file grant.'
     }
     $root = Split-Path -Parent $context.Data
     if (-not [ClipPlusSetup.ProfileAccess]::Check($root,$context.Sid,$false) -or
-        -not (Get-Acl -LiteralPath $path).GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access).Contains($context.Sid)) { throw 'Retry must obtain consent again.' }
+        -not (Test-ProfileGrant $path)) { throw 'Retry must obtain consent again.' }
     if ([ClipPlusSetup.ProfileAccess]::Check($root,$context.Sid,$true) -or
-        (Get-Acl -LiteralPath $path).GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access).Contains($context.Sid) -or
+        (Test-ProfileGrant $path) -or
         [IO.File]::ReadAllText($path) -ne 'fixture') { throw 'Retry failed to protect the late file.' }
     Assert-ProfileGrant $false
     Remove-Item -LiteralPath $path
