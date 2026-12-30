@@ -164,6 +164,41 @@ internal static partial class Program
             finally { Native.CloseClipboard(); }
         });
 
+        var jxl = Native.RegisterClipboardFormat("image/jxl");
+        foreach (var size in new[] { 31, 4097, 65533, 1048579, 8388608 })
+        {
+            var pixels = new byte[size];
+            new Random(23).NextBytes(pixels);
+            var provider = new FixtureDataObject(jxl, pixels, TYMED.TYMED_HGLOBAL, fixedMemory: true);
+            SetOleClipboard(provider);
+            var before = GC.GetTotalMemory(true);
+            var startedAt = System.Diagnostics.Stopwatch.StartNew();
+            try
+            {
+                Begin();
+                var delta = GC.GetTotalMemory(false) - before;
+                Restore();
+                Console.WriteLine($"JXL size={size} requests={provider.Requests} elapsed={startedAt.ElapsedMilliseconds}ms managedDelta={delta}");
+            }
+            catch (ClipboardPreservationException ex)
+            {
+                Console.WriteLine($"JXL size={size} requests={provider.Requests} {ex.Diagnostic}");
+            }
+            var actual = ReadNative(source, jxl);
+            Console.WriteLine($"JXL native={actual.Length} payloadEqual={actual.Take(size).SequenceEqual(pixels)}");
+        }
+        var conflict = new byte[128];
+        SetOleClipboard(new FixtureDataObject(jxl, conflict, TYMED.TYMED_HGLOBAL));
+        var changed = (byte[])conflict.Clone();
+        changed[127] = 1;
+        Retry(() => AddNativeFormat(source, jxl, changed));
+        try { Begin(); throw new InvalidOperationException("Unexpected JXL replacement"); }
+        catch (ClipboardPreservationException ex)
+        {
+            Console.WriteLine($"JXL explicit conflict {ex.Diagnostic}");
+            Check(ex.Reason == PreservationFailure.OleNativeMismatch && ex.Format == jxl, "JXL disagreement reproduced");
+        }
+
         var format = Native.RegisterClipboardFormat("ClipPlus flat OLE synthetic fixture");
         // Use a complete deterministic binary representation, not a
         // string with an ambiguous allocator-aligned tail.
@@ -410,8 +445,9 @@ internal static partial class Program
     [ComVisible(true)]
     private sealed class FixtureDataObject(uint id, byte[] bytes, TYMED media, int index = -1,
         bool differingStream = false, int? streamLength = null, int? transferPosition = null,
-        TYMED[]? descriptors = null, int? getError = null) : OleDataObject
+        TYMED[]? descriptors = null, int? getError = null, bool fixedMemory = false) : OleDataObject
     {
+        internal int Requests { get; private set; }
         internal static FORMATETC Format(uint id, TYMED medium, int index = -1) => new()
         {
             cfFormat = unchecked((short)id), dwAspect = DVASPECT.DVASPECT_CONTENT,
@@ -425,7 +461,8 @@ internal static partial class Program
         {
             if (getError is int error) throw new COMException("Synthetic OLE read failure", error);
             Marshal.ThrowExceptionForHR(QueryGetData(ref format));
-            var global = Native.GlobalAlloc(0x42, (nuint)bytes.Length);
+            Requests++;
+            var global = Native.GlobalAlloc(fixedMemory ? 0u : 0x42u, (nuint)bytes.Length);
             if (global == 0) throw Native.Error("Allocate OLE fixture");
             try
             {
