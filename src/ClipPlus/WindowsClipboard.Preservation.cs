@@ -461,7 +461,7 @@ internal sealed partial class WindowsClipboard
             data.GetData(ref item, out var medium);
             try
             {
-                if (medium.tymed != TYMED.TYMED_HGLOBAL || medium.unionmember == 0)
+                if (medium.tymed != TYMED.TYMED_HGLOBAL || medium.unionmember == IntPtr.Zero)
                     throw new ClipboardPreservationException(PreservationFailure.OleGlobal, id);
                 using var source = new LockedGlobal(medium.unionmember, id, ole: true);
                 if (_handles.TryGetValue(id, out var previous))

@@ -378,6 +378,47 @@ internal static partial class Program
             Check(ReadNative(source, jxl).AsSpan().SequenceEqual(pixels), "fixed HGLOBAL preserved including final byte");
         }
 
+        // Model a Qt-style provider offering several encodings plus a
+        // marker. Opaque synthetic buffers exercise transfer, not decoding.
+        var large = new byte[8 * 1024 * 1024];
+        var alternatives = new Dictionary<uint, byte[]>
+        {
+            [Native.RegisterClipboardFormat("image/jpeg")] = new byte[4 * 1024 * 1024 + 1],
+            [Native.RegisterClipboardFormat("image/png")] = new byte[6 * 1024 * 1024 + 3],
+            [Native.RegisterClipboardFormat("application/x-td-use-jpeg")] = new byte[] { 49 }
+        };
+        var random = new Random(23);
+        random.NextBytes(large);
+        foreach (var alt in alternatives.Values.Where(value => value.Length > 1)) random.NextBytes(alt);
+        var multi = new FixtureDataObject(jxl, large, TYMED.TYMED_HGLOBAL, fixedMemory: true, extraGlobals: alternatives);
+        setOle(multi);
+        using (var current = System.Diagnostics.Process.GetCurrentProcess())
+        {
+            var managed = GC.GetTotalMemory(true);
+            current.Refresh();
+            var cpu = current.TotalProcessorTime;
+            var initial = current.PrivateMemorySize64;
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            begin();
+            var staged = GC.GetTotalMemory(false) - managed;
+            current.Refresh();
+            var privateDelta = current.PrivateMemorySize64 - initial;
+            restore();
+            var reads = multi.Requests;
+            for (var repeat = 0; repeat < 4; repeat++)
+            {
+                begin();
+                restore();
+            }
+            clock.Stop();
+            current.Refresh();
+            Console.WriteLine($"JXL multi 5 pastes: requests={multi.Requests} managedDelta={staged} privateDelta={privateDelta} " +
+                $"elapsed={clock.ElapsedMilliseconds}ms cpu={(current.TotalProcessorTime - cpu).TotalMilliseconds:F1}ms");
+            Check(reads == multi.Requests && ReadNative(source, jxl).AsSpan().SequenceEqual(large) &&
+                alternatives.All(pair => ReadNative(source, pair.Key).AsSpan().SequenceEqual(pair.Value)),
+                "multi-format images and marker restored exactly without more provider calls");
+        }
+
         // Force a real same-owner disagreement without changing OLE data.
         var conflict = new byte[8193];
         foreach (var length in new[] { conflict.Length, conflict.Length + 1 })
@@ -511,7 +552,8 @@ internal static partial class Program
     [ComVisible(true)]
     private sealed class FixtureDataObject(uint id, byte[] bytes, TYMED media, int index = -1,
         bool differingStream = false, int? streamLength = null, int? transferPosition = null,
-        TYMED[]? descriptors = null, int? getError = null, bool fixedMemory = false, byte[]? firstRender = null) : OleDataObject
+        TYMED[]? descriptors = null, int? getError = null, bool fixedMemory = false, byte[]? firstRender = null,
+        Dictionary<uint, byte[]>? extraGlobals = null) : OleDataObject
     {
         internal int Requests { get; private set; }
         internal static FORMATETC Format(uint id, TYMED medium, int index = -1) => new()
@@ -521,14 +563,17 @@ internal static partial class Program
         };
 
         public int QueryGetData(ref FORMATETC format) =>
-            (ushort)format.cfFormat == id && format.lindex == index && (format.tymed & media) != 0 ? 0 : unchecked((int)0x80040064);
+            format.lindex == index && ((ushort)format.cfFormat == id ? (format.tymed & media) != 0 :
+                extraGlobals?.ContainsKey((ushort)format.cfFormat) == true && (format.tymed & TYMED.TYMED_HGLOBAL) != 0)
+                ? 0 : unchecked((int)0x80040064);
 
         public void GetData(ref FORMATETC format, out STGMEDIUM medium)
         {
             if (getError is int error) throw new COMException("Synthetic OLE read failure", error);
             Marshal.ThrowExceptionForHR(QueryGetData(ref format));
             Requests++;
-            var rendered = Requests == 1 && firstRender is not null ? firstRender : bytes;
+            var rendered = (ushort)format.cfFormat != id ? extraGlobals![(ushort)format.cfFormat] :
+                Requests == 1 && firstRender is not null ? firstRender : bytes;
             var global = Native.GlobalAlloc(fixedMemory ? 0u : 0x42u, (nuint)rendered.Length);
             if (global == 0) throw Native.Error("Allocate OLE fixture");
             try
@@ -565,8 +610,14 @@ internal static partial class Program
             }
             finally { if (global != 0) Native.GlobalFree(global); }
         }
-        public IEnumFORMATETC EnumFormatEtc(DATADIR direction) => direction == DATADIR.DATADIR_GET ?
-            new FormatEnumerator((descriptors ?? new[] { media }).Select(m => Format(id, m, index)).ToArray()) : new FormatEnumerator(Array.Empty<FORMATETC>());
+        public IEnumFORMATETC EnumFormatEtc(DATADIR direction)
+        {
+            if (direction != DATADIR.DATADIR_GET) return new FormatEnumerator(Array.Empty<FORMATETC>());
+            var formats = (descriptors ?? new[] { media }).Select(m => Format(id, m, index));
+            if (extraGlobals is not null)
+                formats = formats.Concat(extraGlobals.Keys.Select(key => Format(key, TYMED.TYMED_HGLOBAL)));
+            return new FormatEnumerator(formats.ToArray());
+        }
         public int GetCanonicalFormatEtc(ref FORMATETC input, out FORMATETC output)
         { output = input; output.ptd = IntPtr.Zero; return 0x00040130; }
         public void GetDataHere(ref FORMATETC format, ref STGMEDIUM medium)
@@ -576,11 +627,12 @@ internal static partial class Program
                 throw new COMException("Fixture medium mismatch", unchecked((int)0x80040069));
             if (medium.tymed == TYMED.TYMED_HGLOBAL)
             {
-                if (Native.GlobalSize(medium.unionmember) < (nuint)bytes.Length)
+                var value = (ushort)format.cfFormat == id ? bytes : extraGlobals![(ushort)format.cfFormat];
+                if (Native.GlobalSize(medium.unionmember) < (nuint)value.Length)
                     throw new COMException("Fixture global storage too small", unchecked((int)0x80030070));
                 var pointer = Native.GlobalLock(medium.unionmember);
                 if (pointer == 0) throw Native.Error("Lock provided fixture global");
-                try { Marshal.Copy(bytes, 0, pointer, bytes.Length); }
+                try { Marshal.Copy(value, 0, pointer, value.Length); }
                 finally { Native.GlobalUnlock(medium.unionmember); }
                 return;
             }
