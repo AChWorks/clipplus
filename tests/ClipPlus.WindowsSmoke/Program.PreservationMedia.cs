@@ -199,6 +199,30 @@ internal static partial class Program
             Check(ex.Reason == PreservationFailure.OleNativeMismatch && ex.Format == jxl, "JXL disagreement reproduced");
         }
 
+        // Synthetic blue 8x8 JPEG XL image. The first
+        // OLE request is stale, subsequent renders agree with Win32.
+        var blue = Convert.FromBase64String("/wpBBgATiAIAuAC1nyAAABUqo4wbvJzr+fJDh8W0jesMbbVtYQljs70wSEg4atCaTezEYBgnlSQA");
+        var stale = (byte[])blue.Clone();
+        stale[stale.Length - 1] ^= 1;
+        var transient = new FixtureDataObject(jxl, blue, TYMED.TYMED_HGLOBAL, fixedMemory: true, firstRender: stale);
+        SetOleClipboard(transient);
+        Retry(() => AddNativeFormat(source, jxl, blue));
+        var start = Native.GetTickCount64();
+        for (var attempt = 0; ; attempt++)
+        {
+            bool ready;
+            try { ready = clipboard.TryBeginPreservedPaste(selected, process, () => true, attempt, start); }
+            catch (ClipboardPreservationException ex)
+            {
+                Console.WriteLine($"JXL transient requests={transient.Requests} {ex.Diagnostic}");
+                throw;
+            }
+            if (ready) break;
+            Check(attempt == 0 && !clipboard.PreservationPending, "JXL single clean retry");
+        }
+        Restore();
+        Check(ReadNative(source, jxl).SequenceEqual(blue), "JXL transient restored byte for byte");
+
         var format = Native.RegisterClipboardFormat("ClipPlus flat OLE synthetic fixture");
         // Use a complete deterministic binary representation, not a
         // string with an ambiguous allocator-aligned tail.
@@ -445,7 +469,7 @@ internal static partial class Program
     [ComVisible(true)]
     private sealed class FixtureDataObject(uint id, byte[] bytes, TYMED media, int index = -1,
         bool differingStream = false, int? streamLength = null, int? transferPosition = null,
-        TYMED[]? descriptors = null, int? getError = null, bool fixedMemory = false) : OleDataObject
+        TYMED[]? descriptors = null, int? getError = null, bool fixedMemory = false, byte[]? firstRender = null) : OleDataObject
     {
         internal int Requests { get; private set; }
         internal static FORMATETC Format(uint id, TYMED medium, int index = -1) => new()
@@ -462,7 +486,8 @@ internal static partial class Program
             if (getError is int error) throw new COMException("Synthetic OLE read failure", error);
             Marshal.ThrowExceptionForHR(QueryGetData(ref format));
             Requests++;
-            var global = Native.GlobalAlloc(fixedMemory ? 0u : 0x42u, (nuint)bytes.Length);
+            var rendered = Requests == 1 && firstRender is not null ? firstRender : bytes;
+            var global = Native.GlobalAlloc(fixedMemory ? 0u : 0x42u, (nuint)rendered.Length);
             if (global == 0) throw Native.Error("Allocate OLE fixture");
             try
             {
@@ -471,7 +496,7 @@ internal static partial class Program
                 var asStream = (format.tymed & TYMED.TYMED_HGLOBAL) == 0;
                 try
                 {
-                    Marshal.Copy(bytes, 0, pointer, bytes.Length);
+                    Marshal.Copy(rendered, 0, pointer, rendered.Length);
                     if (asStream && differingStream) Marshal.WriteByte(pointer, 0, (byte)(bytes[0] ^ 0xFF));
                 }
                 finally { Native.GlobalUnlock(global); }
