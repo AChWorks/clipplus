@@ -401,7 +401,7 @@ internal static partial class Program
         {
             var wrong = new byte[length];
             if (length == conflict.Length) wrong[length - 1] = 1;
-            var provider = new FixtureDataObject(jxl, conflict, TYMED.TYMED_HGLOBAL);
+            var provider = new FixtureDataObject(jxl, conflict, TYMED.TYMED_HGLOBAL, firstRenderDelayMs: 300);
             SetOleClipboard(provider);
             Retry(() => AddNativeFormat(source, jxl, wrong));
             var sequence = clipboard.Sequence;
@@ -419,7 +419,8 @@ internal static partial class Program
                 catch (ClipboardPreservationException ex)
                 {
                     var expected = length == conflict.Length ? PreservationFailure.OleNativeMismatch : PreservationFailure.OleNativeLength;
-                    Check(attempt == 1 && ex.Reason == expected && ex.Format == jxl,
+                    Check(attempt == 1 && ex.Reason == expected && ex.Format == jxl &&
+                        ex.Diagnostic.EndsWith($" firstMismatchFormat={jxl}", StringComparison.Ordinal),
                         $"persistent JXL disagreement classified: {ex.Diagnostic}");
                 }
                 Check(!reachedPublication && !clipboard.PreservationPending && clipboard.Sequence == sequence &&
@@ -428,6 +429,15 @@ internal static partial class Program
             }
             Check(provider.Requests == 2, "no unbounded render retries");
         }
+
+        var exhausted = new WindowsClipboard.PasteRetryBudget();
+        var discrepancy = new ClipboardPreservationException(PreservationFailure.OleNativeMismatch, jxl);
+        Check(!exhausted.TryReserveRetry(discrepancy, WindowsClipboard.PasteRetries),
+            "a late first disagreement cannot extend the total attempt cap");
+        var expired = new WindowsClipboard.PasteRetryBudget();
+        System.Threading.Thread.Sleep(300);
+        Check(!expired.TryReserveRetry(new ClipboardPreservationException(PreservationFailure.NativeRead, jxl), 1),
+            "slow native read failures keep the transient deadline");
 
         var verify = PublishTransientImage(source);
         var retryBudget = AfterContention();

@@ -32,8 +32,10 @@ internal sealed class ClipboardPreservationException : Exception
     internal PreservationFailure Reason { get; }
     internal uint Format { get; }
     internal int? Code { get; }
+    internal uint? FirstMismatchFormat { get; set; }
     internal string Diagnostic => $"reason={Reason} format={Format}" +
-        (Code is int value ? $" native=0x{value:X8}" : "");
+        (Code is int value ? $" native=0x{value:X8}" : "") +
+        (FirstMismatchFormat is uint first ? $" firstMismatchFormat={first}" : "");
 
     // Missing delayed data can be temporary. OLE errors must explicitly
     // indicate pending data or a busy server, never incompatible media.
@@ -61,22 +63,25 @@ internal sealed partial class WindowsClipboard
     internal const int PasteRetries = 5;
     internal const int PasteRetryDelayMs = 40;
 
-    // One budget per paste, including time spent waiting for the clipboard.
-    // Contention before the first comparison does not spend the one fresh
-    // comparison allowed for a lazily rendered representation.
+    // Keep the overall attempt cap. The short deadline bounds transient
+    // read failures, but a successful lazy render can itself take longer.
+    // Give a disagreement one fresh comparison even after such a render.
     internal sealed class PasteRetryBudget
     {
         private readonly ulong _started = Native.GetTickCount64();
-        private bool _retriedMismatch;
+        private uint? _firstMismatchFormat;
 
-        internal bool CanRetry(ClipboardPreservationException error, int attempt) =>
-            attempt < PasteRetries && Native.GetTickCount64() - _started < PasteRetries * PasteRetryDelayMs &&
-            (error.Retryable || (!_retriedMismatch &&
-                error.Reason is PreservationFailure.OleNativeMismatch or PreservationFailure.OleNativeLength));
-
-        internal void RecordRetry(ClipboardPreservationException error)
+        internal bool TryReserveRetry(ClipboardPreservationException error, int attempt)
         {
-            if (!error.Retryable) _retriedMismatch = true;
+            error.FirstMismatchFormat = _firstMismatchFormat;
+            if (attempt >= PasteRetries) return false;
+            if (error.Retryable)
+                return Native.GetTickCount64() - _started < PasteRetries * PasteRetryDelayMs;
+            if (_firstMismatchFormat.HasValue ||
+                error.Reason is not (PreservationFailure.OleNativeMismatch or PreservationFailure.OleNativeLength))
+                return false;
+            _firstMismatchFormat = error.Format;
+            return true;
         }
     }
 
@@ -84,11 +89,11 @@ internal sealed partial class WindowsClipboard
         int attempt, PasteRetryBudget budget)
     {
         try { return BeginPreservedPaste(payload, targetProcess, canPublish); }
-        catch (ClipboardPreservationException ex) when (!PreservationPending && budget.CanRetry(ex, attempt))
+        catch (ClipboardPreservationException ex) when (!PreservationPending)
         {
             // Never select one side of a disagreement or trim a suffix.
             // Release the lock, discard all handles and revalidate from scratch.
-            budget.RecordRetry(ex);
+            if (!budget.TryReserveRetry(ex, attempt)) throw;
             return false;
         }
     }
