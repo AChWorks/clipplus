@@ -26,7 +26,6 @@ UI_TESTS = {
     "Program.Categories.cs", "Program.DelayedInput.cs", "Program.Glass.cs",
     "Program.InputProbe.cs", "Program.Quick.cs", "Program.Width.cs", "Program.UI.cs",
 }
-CLIPBOARD_TESTS = {"Program.Clipboard.cs", "Program.Preservation.cs", "Program.PreservationMedia.cs"}
 UI_FILES = {
     "HistoryList.cs", "OutsideClickMonitor.cs",
     "FloatingIconWindow.xaml", "FloatingIconWindow.xaml.cs",
@@ -112,8 +111,11 @@ def input_checks(path, *, evidence=False):
         name = path.removeprefix("tests/ClipPlus.WindowsSmoke/")
         if name in UI_TESTS:
             return impact({"ui"})
-        if name in CLIPBOARD_TESTS:
+        if name == "Program.Clipboard.cs":
             return impact({"clipboard"})
+        if name in {"Program.Preservation.cs", "Program.PreservationMedia.cs"}:
+            # Installed pin tests use the native reader and OLE image fixtures.
+            return impact({"clipboard", "runtime"})
         if name == "Program.Notices.cs":
             return impact({"notices"})
         if name == "Program.Benchmark.cs":
